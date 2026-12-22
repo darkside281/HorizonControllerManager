@@ -58,9 +58,10 @@ Terminal=false
 Categories=Utility;HardwareSettings;
 EOF
 
+UPDATE_INFO="gh-releases-zsync|darkside281|HorizonControllerManager|latest|Horizon_Controller_Manager-*x86_64.AppImage.zsync"
 if [[ -f "$RUNTIME_FILE" ]]; then
-    ARCH=x86_64 appimagetool --runtime-file "$RUNTIME_FILE" "$APPDIR" "$OUT_IMAGE"
+    ARCH=x86_64 appimagetool -u "$UPDATE_INFO" --runtime-file "$RUNTIME_FILE" "$APPDIR" "$OUT_IMAGE"
 else
-    ARCH=x86_64 appimagetool "$APPDIR" "$OUT_IMAGE"
+    ARCH=x86_64 appimagetool -u "$UPDATE_INFO" "$APPDIR" "$OUT_IMAGE"
 fi
-echo "Built $OUT_IMAGE"
+echo "Built $OUT_IMAGE (with embedded Gear Lever / zsync update info)"
