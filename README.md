@@ -1,6 +1,16 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="128" alt="Horizon Controller Manager Logo" />
+
 # Horizon Controller Manager
 
-A native Linux PyQt6 desktop app for managing, testing, and configuring Sony PS5 DualSense controllers.
+A clean, native **Linux PS5 DualSense manager** built with PyQt6 — designed for live button, stick, trigger, touchpad & motion testing, RGB lightbar customization, adaptive triggers, and emulator motion streaming.
+
+**100% Free & Open Source · No Ads or Telemetry · Built-in DSU Motion Server · AppImage & Source · Linux (Kernel 5.12+)**
+
+</div>
+
+---
 
 ## Features
 - **Live Input & Motion Tester**: Real-time button, D-pad, analog stick (with drift % and circularity trace), L2/R2 trigger, 2-finger touchpad, accelerometer tilt, and gyroscope visualization.
