@@ -1,0 +1,1835 @@
+"""Main window for Horizon Controller Manager."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from PyQt6.QtCore import QPointF, Qt, QTimer
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .backend import (
+    ControllerDevice,
+    EvdevReaderWorker,
+    InputState,
+    MotionState,
+    check_led_permissions,
+    check_system_dependencies,
+    install_udev_rules_gui,
+    list_controllers,
+    power_off_controller,
+    read_battery,
+    read_info,
+    set_attenuation,
+    set_lightbar,
+    set_lightbar_state,
+    set_mic_led,
+    set_microphone_state,
+    set_microphone_volume,
+    set_player_leds,
+    set_speaker_state,
+    set_trigger_effect,
+    set_volume,
+    trigger_rumble,
+)
+from .controller_widget import DualSenseWidget
+from .dsu_server import DsuServer
+
+CONFIG_PATH = Path.home() / ".config" / "dualsense-studio" / "settings.json"
+AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dualsense-studio.desktop"
+_BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+RUN_SCRIPT_PATH = Path(os.environ["APPIMAGE"]) if os.environ.get("APPIMAGE") else (_BASE_DIR / "run.sh")
+ASSETS_DIR = _BASE_DIR / "assets"
+LOGO_PATH = ASSETS_DIR / "logo.svg"
+TRAY_WHITE_PATH = ASSETS_DIR / "tray-white.svg"
+TRAY_BLACK_PATH = ASSETS_DIR / "tray-black.svg"
+
+DARK_STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-family: "Inter", "Noto Sans", "Sans";
+    font-size: 13px;
+}
+QLabel, QCheckBox, QSlider {
+    background-color: transparent;
+}
+QStackedWidget, QStackedWidget > QWidget {
+    background-color: transparent;
+}
+QGroupBox {
+    background-color: #131d33;
+    border: 1px solid #24324d;
+    border-radius: 10px;
+    margin-top: 10px;
+    padding-top: 12px;
+    font-weight: bold;
+    color: #94a3b8;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    background-color: #131d33;
+    color: #5eead4;
+}
+QPushButton {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 7px 12px;
+    color: #e2e8f0;
+    font-weight: 600;
+}
+QPushButton#presetBtn {
+    padding: 6px 6px;
+    font-size: 12px;
+}
+QPushButton:hover {
+    background-color: #26354d;
+    border-color: #38bdf8;
+}
+QPushButton:pressed {
+    background-color: #0f172a;
+}
+QPushButton#primaryBtn {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #0d9488);
+    border-color: #38bdf8;
+    color: white;
+}
+QPushButton#primaryBtn:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ea5e9, stop:1 #14b8a6);
+}
+QPushButton#dangerBtn {
+    background-color: #881337;
+    border-color: #be123c;
+    color: white;
+}
+QPushButton#dangerBtn:hover {
+    background-color: #9f1239;
+}
+QComboBox {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 10px;
+    color: #e2e8f0;
+}
+QSpinBox {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 0px 6px;
+    min-height: 20px;
+    max-height: 22px;
+    color: #e2e8f0;
+}
+QListWidget#navList {
+    background-color: #0b1220;
+    border: 1px solid #24324d;
+    border-radius: 10px;
+    padding: 6px;
+    outline: none;
+}
+QListWidget#navList::item {
+    padding: 10px 12px;
+    margin: 2px 0;
+    border-radius: 7px;
+    color: #94a3b8;
+    font-weight: 600;
+}
+QListWidget#navList::item:hover {
+    background-color: #162036;
+    color: #e2e8f0;
+}
+QListWidget#navList::item:selected {
+    background-color: #1e293b;
+    color: #38bdf8;
+    border-left: 3px solid #2dd4bf;
+}
+QFrame#pagePanel {
+    border: 1px solid #24324d;
+    border-radius: 10px;
+    background-color: #131d33;
+}
+QProgressBar {
+    border: 1px solid #334155;
+    border-radius: 6px;
+    background-color: #1e293b;
+    text-align: center;
+    height: 20px;
+    font-weight: bold;
+}
+QProgressBar::chunk {
+    background-color: #2dd4bf;
+    border-radius: 5px;
+}
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #24324d;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #38bdf8;
+    width: 16px;
+    height: 16px;
+    margin: -5px 0;
+    border-radius: 8px;
+}
+"""
+
+COLOR_PRESETS = [
+    ("Aurora Teal", (45, 212, 191)),
+    ("Aurora Sky", (56, 189, 248)),
+    ("Aurora Violet", (168, 85, 247)),
+    ("PS Blue", (0, 112, 243)),
+    ("Crimson", (235, 45, 70)),
+    ("Gold", (255, 185, 25)),
+    ("White", (255, 255, 255)),
+    ("Off", (0, 0, 0)),
+]
+
+DEFAULT_PROFILES: Dict[str, Dict[str, object]] = {
+    "Default": {
+        "rgb": [45, 212, 191],
+        "brightness": 255,
+        "player_leds": 1,
+        "trigger_side": "both",
+        "trigger_mode": "off",
+        "trigger_pos": 2,
+        "trigger_strength": 6,
+        "rumble_atten": 0,
+        "trigger_atten": 0,
+    },
+    "FPS": {
+        "rgb": [235, 45, 70],
+        "brightness": 220,
+        "player_leds": 1,
+        "trigger_side": "right",
+        "trigger_mode": "weapon",
+        "trigger_pos": 2,
+        "trigger_strength": 7,
+        "rumble_atten": 1,
+        "trigger_atten": 0,
+    },
+    "Racing": {
+        "rgb": [56, 189, 248],
+        "brightness": 255,
+        "player_leds": 3,
+        "trigger_side": "both",
+        "trigger_mode": "feedback",
+        "trigger_pos": 1,
+        "trigger_strength": 5,
+        "rumble_atten": 0,
+        "trigger_atten": 0,
+    },
+    "Night Mode": {
+        "rgb": [168, 85, 247],
+        "brightness": 65,
+        "player_leds": 0,
+        "trigger_side": "both",
+        "trigger_mode": "off",
+        "trigger_pos": 2,
+        "trigger_strength": 4,
+        "rumble_atten": 3,
+        "trigger_atten": 2,
+    },
+}
+
+
+class TiltBubbleWidget(QWidget):
+    """2D spirit-level / tilt visualizer driven by DualSense accelerometer axes."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(140, 140)
+        self._nx = 0.0
+        self._ny = 0.0
+
+    def set_accel(self, ax: int, ay: int, az: int) -> None:
+        # 8192 raw units ~= 1g; clamp to [-1g, 1g]
+        self._nx = max(-1.0, min(1.0, ax / 8192.0))
+        self._ny = max(-1.0, min(1.0, -az / 8192.0))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        r = 60.0
+
+        p.setPen(QPen(QColor("#334155"), 2.0))
+        p.setBrush(QColor("#0f172a"))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+        p.setPen(QPen(QColor("#24324d"), 1.0))
+        p.drawLine(QPointF(cx - r + 6, cy), QPointF(cx + r - 6, cy))
+        p.drawLine(QPointF(cx, cy - r + 6), QPointF(cx, cy + r - 6))
+        p.drawEllipse(QPointF(cx, cy), 14, 14)
+
+        bx = cx + self._nx * (r - 14)
+        by = cy + self._ny * (r - 14)
+        p.setPen(QPen(QColor("#5eead4"), 1.5))
+        p.setBrush(QColor("#38bdf8"))
+        p.drawEllipse(QPointF(bx, by), 9, 9)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Horizon Controller Manager")
+        if LOGO_PATH.exists():
+            self.setWindowIcon(QIcon(str(LOGO_PATH)))
+        self.resize(1140, 690)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        self._devices: List[ControllerDevice] = []
+        self._active_device: Optional[ControllerDevice] = None
+        self._reader: Optional[EvdevReaderWorker] = None
+        self._last_activity_ts: float = time.monotonic()
+        self._auto_off_triggered = False
+        self._low_battery_notified = False
+        self._last_mic_battery_state: Optional[str] = None
+        self._aurora_phase = 0.0
+        self._dsu = DsuServer()
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._tray_battery_act: Optional[QAction] = None
+        self._tray_profiles_menu: Optional[QMenu] = None
+
+        self._settings: Dict[str, object] = self._load_settings()
+        self._current_rgb = list(self._settings.get("rgb", [45, 212, 191]))  # type: ignore[arg-type]
+
+        self._build_ui()
+        self._apply_window_icon()
+        self._setup_tray()
+        self._setup_timers()
+        self._sync_dsu_server()
+        self.refresh_devices(apply_saved_color=True)
+        QTimer.singleShot(250, self._check_led_permissions_startup)
+
+    def _load_settings(self) -> Dict[str, object]:
+        defaults: Dict[str, object] = {
+            "rgb": [45, 212, 191],
+            "brightness": 255,
+            "player_leds": 1,
+            "mic_led": "off",
+            "auto_off_enabled": True,
+            "auto_off_minutes": 15,
+            "minimize_to_tray": True,
+            "start_minimized": True,
+            "tray_icon_style": "white",
+            "tray_custom_icon": "",
+            "low_battery_notify": True,
+            "low_battery_threshold": 20,
+            "battery_color_mode": False,
+            "mic_battery_mode": False,
+            "horizon_aurora_mode": False,
+            "dsu_enabled": True,
+            "dsu_host": "127.0.0.1",
+            "dsu_port": 26760,
+            "profiles": dict(DEFAULT_PROFILES),
+        }
+        try:
+            if CONFIG_PATH.exists():
+                data = json.loads(CONFIG_PATH.read_text())
+                if isinstance(data, dict):
+                    defaults.update(data)
+        except Exception:
+            pass
+        return defaults
+
+    def _save_settings(self) -> None:
+        try:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CONFIG_PATH.write_text(json.dumps(self._settings, indent=2))
+        except Exception:
+            pass
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        main_layout = QVBoxLayout(root)
+        main_layout.setSpacing(12)
+        main_layout.setContentsMargins(14, 14, 14, 14)
+
+        # --- Top Bar ---
+        top_bar = QHBoxLayout()
+        if LOGO_PATH.exists():
+            logo_lbl = QLabel()
+            logo_lbl.setPixmap(QIcon(str(LOGO_PATH)).pixmap(34, 34))
+            top_bar.addWidget(logo_lbl)
+        title_lbl = QLabel("<b>Horizon Controller Manager</b>")
+        title_lbl.setStyleSheet("font-size: 15px; color: #f8fafc; margin-right: 10px;")
+        top_bar.addWidget(title_lbl)
+
+        top_bar.addWidget(QLabel("<b>Controller:</b>"))
+
+        self.device_combo = QComboBox()
+        self.device_combo.setMinimumWidth(260)
+        self.device_combo.currentIndexChanged.connect(self._on_device_selected)
+        top_bar.addWidget(self.device_combo)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(lambda: self.refresh_devices(apply_saved_color=False))
+        top_bar.addWidget(refresh_btn)
+
+        self.conn_badge = QLabel("Disconnected")
+        self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #232836; color: #9aa5bc;")
+        top_bar.addWidget(self.conn_badge)
+
+        top_bar.addStretch()
+
+        top_bar.addWidget(QLabel("<b>Battery:</b>"))
+        self.battery_bar = QProgressBar()
+        self.battery_bar.setRange(0, 100)
+        self.battery_bar.setValue(0)
+        self.battery_bar.setFixedWidth(150)
+        self.battery_bar.setFormat("--%")
+        top_bar.addWidget(self.battery_bar)
+
+        self.battery_status_lbl = QLabel("")
+        top_bar.addWidget(self.battery_status_lbl)
+
+        self.power_off_btn = QPushButton("Power Off")
+        self.power_off_btn.setObjectName("dangerBtn")
+        self.power_off_btn.clicked.connect(self._on_power_off_clicked)
+        top_bar.addWidget(self.power_off_btn)
+
+        main_layout.addLayout(top_bar)
+
+        # --- Content Split ---
+        content = QHBoxLayout()
+        content.setSpacing(14)
+
+        # Left: Visualizer + Telemetry
+        left_panel = QVBoxLayout()
+        viz_group = QGroupBox("Live Input Tester (Buttons, Sticks, Triggers, Touchpad)")
+        viz_layout = QVBoxLayout(viz_group)
+
+        self.controller_widget = DualSenseWidget()
+        self.controller_widget.set_lightbar_color(*self._current_rgb)
+        viz_layout.addWidget(self.controller_widget)
+
+        telem_row = QHBoxLayout()
+        self.telem_label = QLabel("LS: (128, 128)  |  RS: (128, 128)  |  L2: 0  |  R2: 0  |  Touch: --")
+        self.telem_label.setStyleSheet("color: #9aa5bc; font-family: monospace; font-size: 12px;")
+        telem_row.addWidget(self.telem_label)
+        telem_row.addStretch()
+
+        rumble_left_btn = QPushButton("L")
+        rumble_left_btn.setToolTip("Test Left (Strong) Rumble Motor")
+        rumble_left_btn.setObjectName("presetBtn")
+        rumble_left_btn.clicked.connect(lambda: self._on_test_rumble(strong=0xC000, weak=0, label="Left"))
+        telem_row.addWidget(rumble_left_btn)
+
+        rumble_right_btn = QPushButton("R")
+        rumble_right_btn.setToolTip("Test Right (Weak) Rumble Motor")
+        rumble_right_btn.setObjectName("presetBtn")
+        rumble_right_btn.clicked.connect(lambda: self._on_test_rumble(strong=0, weak=0xC000, label="Right"))
+        telem_row.addWidget(rumble_right_btn)
+
+        rumble_btn = QPushButton("Test Rumble")
+        rumble_btn.clicked.connect(lambda: self._on_test_rumble())
+        telem_row.addWidget(rumble_btn)
+        viz_layout.addLayout(telem_row)
+
+        drift_row = QHBoxLayout()
+        self.drift_label = QLabel("LS Drift: 0.0%  |  RS Drift: 0.0%")
+        self.drift_label.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 12px;")
+        drift_row.addWidget(self.drift_label)
+        drift_row.addStretch()
+
+        self.circularity_cb = QCheckBox("Circularity Trace")
+        self.circularity_cb.toggled.connect(self.controller_widget.set_circularity_mode)
+        drift_row.addWidget(self.circularity_cb)
+
+        clear_trace_btn = QPushButton("Clear")
+        clear_trace_btn.clicked.connect(self.controller_widget.clear_circularity)
+        drift_row.addWidget(clear_trace_btn)
+        viz_layout.addLayout(drift_row)
+
+        left_panel.addWidget(viz_group)
+        content.addLayout(left_panel, stretch=3)
+
+        # Right: Vertical Navigation Sidebar + Stacked Pages
+        right_panel = QHBoxLayout()
+        right_panel.setSpacing(10)
+
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("navList")
+        self.nav_list.setFixedWidth(164)
+        self.nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self.page_stack = QStackedWidget()
+        page_frame = QFrame()
+        page_frame.setObjectName("pagePanel")
+        page_frame.setMinimumWidth(445)
+        page_layout = QVBoxLayout(page_frame)
+        page_layout.setContentsMargins(6, 6, 6, 6)
+        page_layout.addWidget(self.page_stack)
+
+        pages = [
+            ("Colors & LEDs", self._build_colors_tab()),
+            ("Triggers", self._build_triggers_tab()),
+            ("Audio & Mic", self._build_audio_tab()),
+            ("Motion", self._build_motion_tab()),
+            ("Profiles", self._build_profiles_tab()),
+            ("Power & Auto-Off", self._build_power_tab()),
+            ("Options", self._build_options_tab()),
+            ("About", self._build_about_tab()),
+        ]
+        for label, widget in pages:
+            self.nav_list.addItem(QListWidgetItem(label))
+            self.page_stack.addWidget(widget)
+
+        self.nav_list.currentRowChanged.connect(self.page_stack.setCurrentIndex)
+        self.nav_list.setCurrentRow(0)
+
+        right_panel.addWidget(self.nav_list)
+        right_panel.addWidget(page_frame, stretch=1)
+        content.addLayout(right_panel, stretch=2)
+
+        main_layout.addLayout(content)
+
+        # Status bar
+        self.statusBar().showMessage("Ready")
+
+    def _build_colors_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        # LED Permissions / udev status banner
+        self.udev_banner = QFrame()
+        self.udev_banner.setStyleSheet(
+            "background-color: #2c2416; border: 1px solid #8a6420; border-radius: 8px; padding: 6px;"
+        )
+        banner_layout = QHBoxLayout(self.udev_banner)
+        banner_layout.setContentsMargins(10, 6, 10, 6)
+        self.udev_status_lbl = QLabel("LED udev rules not installed — hardware colors require sysfs permissions.")
+        self.udev_status_lbl.setWordWrap(True)
+        self.udev_status_lbl.setStyleSheet("border: none; color: #f0c674; font-weight: 600;")
+        banner_layout.addWidget(self.udev_status_lbl, stretch=1)
+
+        self.install_udev_btn = QPushButton("Install udev Rules...")
+        self.install_udev_btn.setObjectName("primaryBtn")
+        self.install_udev_btn.clicked.connect(self._on_install_udev_rules)
+        banner_layout.addWidget(self.install_udev_btn)
+        layout.addWidget(self.udev_banner)
+
+        # Lightbar Color
+        lb_group = QGroupBox("Lightbar Color")
+        lb_layout = QVBoxLayout(lb_group)
+
+        swatch_row = QHBoxLayout()
+        self.color_swatch = QFrame()
+        self.color_swatch.setFixedSize(44, 30)
+        self._update_swatch()
+        swatch_row.addWidget(self.color_swatch)
+
+        pick_btn = QPushButton("Choose Custom Color...")
+        pick_btn.setObjectName("primaryBtn")
+        pick_btn.clicked.connect(self._on_pick_color)
+        swatch_row.addWidget(pick_btn)
+
+        lb_off_btn = QPushButton("Turn Off")
+        lb_off_btn.clicked.connect(lambda: self._on_preset_color((0, 0, 0)))
+        swatch_row.addWidget(lb_off_btn)
+        lb_layout.addLayout(swatch_row)
+
+        self.horizon_aurora_btn = QPushButton("Horizon Logo Color Scheme (Animated Cycle)")
+        self.horizon_aurora_btn.setCheckable(True)
+        self.horizon_aurora_btn.setChecked(bool(self._settings.get("horizon_aurora_mode", False)))
+        self.horizon_aurora_btn.toggled.connect(self._on_horizon_aurora_toggled)
+        lb_layout.addWidget(self.horizon_aurora_btn)
+
+        # Presets grid
+        presets_row1 = QHBoxLayout()
+        presets_row2 = QHBoxLayout()
+        for idx, (name, rgb) in enumerate(COLOR_PRESETS):
+            btn = QPushButton(name)
+            btn.setObjectName("presetBtn")
+            btn.clicked.connect(lambda _checked=False, c=rgb: self._on_preset_color(c))
+            (presets_row1 if idx < 4 else presets_row2).addWidget(btn)
+        lb_layout.addLayout(presets_row1)
+        lb_layout.addLayout(presets_row2)
+
+        # Brightness slider
+        bright_row = QHBoxLayout()
+        bright_row.addWidget(QLabel("Brightness:"))
+        self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brightness_slider.setRange(0, 255)
+        self.brightness_slider.setValue(int(self._settings.get("brightness", 255)))  # type: ignore[arg-type]
+        self.brightness_slider.valueChanged.connect(self._on_brightness_changed)
+        bright_row.addWidget(self.brightness_slider)
+        self.brightness_val_lbl = QLabel(str(self.brightness_slider.value()))
+        self.brightness_val_lbl.setFixedWidth(32)
+        bright_row.addWidget(self.brightness_val_lbl)
+        lb_layout.addLayout(bright_row)
+
+        layout.addWidget(lb_group)
+
+        # Player & Mic LEDs
+        leds_group = QGroupBox("Player && Microphone LEDs")
+        form = QFormLayout(leds_group)
+
+        self.player_leds_combo = QComboBox()
+        for i in range(8):
+            label = "Off (0)" if i == 0 else f"Pattern {i}"
+            self.player_leds_combo.addItem(label, i)
+        saved_player = int(self._settings.get("player_leds", 1))  # type: ignore[arg-type]
+        self.player_leds_combo.setCurrentIndex(saved_player)
+        self.player_leds_combo.currentIndexChanged.connect(self._on_player_leds_changed)
+        form.addRow("Player LEDs:", self.player_leds_combo)
+
+        self.mic_led_combo = QComboBox()
+        self.mic_led_combo.addItems(["off", "on", "pulse"])
+        self.mic_led_combo.setCurrentText(str(self._settings.get("mic_led", "off")))
+        self.mic_led_combo.currentTextChanged.connect(self._on_mic_led_changed)
+        form.addRow("Mic LED:", self.mic_led_combo)
+
+        layout.addWidget(leds_group)
+        layout.addStretch()
+        return tab
+
+    def _build_triggers_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        info_lbl = QLabel(
+            "Test DualSense adaptive trigger resistance & feedback effects, then pull L2/R2 to feel and see them."
+        )
+        info_lbl.setWordWrap(True)
+        info_lbl.setStyleSheet("color: #9aa5bc;")
+        layout.addWidget(info_lbl)
+
+        trig_group = QGroupBox("Adaptive Trigger Effect")
+        form = QFormLayout(trig_group)
+
+        self.trig_side_combo = QComboBox()
+        self.trig_side_combo.addItems(["both", "left", "right"])
+        form.addRow("Target Trigger:", self.trig_side_combo)
+
+        self.trig_mode_combo = QComboBox()
+        self.trig_mode_combo.addItems(["off", "feedback", "weapon", "bow", "vibration"])
+        form.addRow("Effect Mode:", self.trig_mode_combo)
+
+        self.trig_pos_slider = QSlider(Qt.Orientation.Horizontal)
+        self.trig_pos_slider.setRange(0, 9)
+        self.trig_pos_slider.setValue(2)
+        form.addRow("Start Position (0-9):", self.trig_pos_slider)
+
+        self.trig_strength_slider = QSlider(Qt.Orientation.Horizontal)
+        self.trig_strength_slider.setRange(1, 8)
+        self.trig_strength_slider.setValue(6)
+        form.addRow("Strength (1-8):", self.trig_strength_slider)
+
+        layout.addWidget(trig_group)
+
+        btn_row = QHBoxLayout()
+        apply_btn = QPushButton("Apply Trigger Effect")
+        apply_btn.setObjectName("primaryBtn")
+        apply_btn.clicked.connect(self._on_apply_trigger)
+        btn_row.addWidget(apply_btn)
+
+        reset_btn = QPushButton("Reset Triggers (Off)")
+        reset_btn.clicked.connect(self._on_reset_trigger)
+        btn_row.addWidget(reset_btn)
+        layout.addLayout(btn_row)
+
+        layout.addStretch()
+        return tab
+
+    def _build_motion_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        tilt_group = QGroupBox("Controller Tilt (Accelerometer)")
+        tilt_layout = QHBoxLayout(tilt_group)
+        self.tilt_bubble = TiltBubbleWidget()
+        tilt_layout.addWidget(self.tilt_bubble)
+
+        self.accel_lbl = QLabel("X:  +0.00 g\nY:  +0.00 g\nZ:  +0.00 g")
+        self.accel_lbl.setStyleSheet("font-family: monospace; font-size: 13px; color: #e2e8f0;")
+        tilt_layout.addWidget(self.accel_lbl)
+        tilt_layout.addStretch()
+        layout.addWidget(tilt_group)
+
+        gyro_group = QGroupBox("Gyroscope (deg/s)")
+        gyro_form = QFormLayout(gyro_group)
+        self.gyro_bars: Dict[str, QProgressBar] = {}
+        self.gyro_val_lbls: Dict[str, QLabel] = {}
+        for axis, title in (("gx", "Pitch (RX):"), ("gy", "Yaw (RY):"), ("gz", "Roll (RZ):")):
+            row = QHBoxLayout()
+            bar = QProgressBar()
+            bar.setRange(-250, 250)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(14)
+            lbl = QLabel("+0.0 °/s")
+            lbl.setFixedWidth(78)
+            lbl.setStyleSheet("font-family: monospace; font-size: 12px;")
+            row.addWidget(bar, stretch=1)
+            row.addWidget(lbl)
+            gyro_form.addRow(title, row)
+            self.gyro_bars[axis] = bar
+            self.gyro_val_lbls[axis] = lbl
+        layout.addWidget(gyro_group)
+
+        dsu_group = QGroupBox("CemuHook / DSU Motion Server")
+        dsu_layout = QVBoxLayout(dsu_group)
+
+        self.dsu_cb = QCheckBox("Enable DSU Motion Server")
+        self.dsu_cb.setChecked(bool(self._settings.get("dsu_enabled", True)))
+        self.dsu_cb.toggled.connect(self._on_dsu_changed)
+        dsu_layout.addWidget(self.dsu_cb)
+
+        addr_row = QHBoxLayout()
+        addr_row.addWidget(QLabel("Host:"))
+        self.dsu_host_edit = QLineEdit(str(self._settings.get("dsu_host", "127.0.0.1")))
+        self.dsu_host_edit.setFixedWidth(120)
+        self.dsu_host_edit.setStyleSheet(
+            "background-color: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; color: #e2e8f0;"
+        )
+        self.dsu_host_edit.editingFinished.connect(self._on_dsu_changed)
+        addr_row.addWidget(self.dsu_host_edit)
+
+        addr_row.addWidget(QLabel("Port:"))
+        self.dsu_port_spin = QSpinBox()
+        self.dsu_port_spin.setRange(1024, 65535)
+        self.dsu_port_spin.setValue(int(self._settings.get("dsu_port", 26760)))  # type: ignore[arg-type]
+        self.dsu_port_spin.valueChanged.connect(self._on_dsu_changed)
+        addr_row.addWidget(self.dsu_port_spin)
+        addr_row.addStretch()
+        dsu_layout.addLayout(addr_row)
+
+        self.dsu_status_lbl = QLabel("Stopped")
+        self.dsu_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        dsu_layout.addWidget(self.dsu_status_lbl)
+
+        dsu_hint = QLabel("In your emulator: enable 'CemuHook / DSU Motion', Host 127.0.0.1, Port 26760, Slot 0.")
+        dsu_hint.setWordWrap(True)
+        dsu_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        dsu_layout.addWidget(dsu_hint)
+
+        layout.addWidget(dsu_group)
+
+        note = QLabel("Note: Motion sensors do not reset the 15-minute idle power-off timer.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        layout.addWidget(note)
+        layout.addStretch()
+        return tab
+
+    def _build_audio_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        audio_group = QGroupBox("Speaker && Microphone")
+        form = QFormLayout(audio_group)
+
+        self.speaker_combo = QComboBox()
+        self.speaker_combo.addItems(["internal", "headphone", "both"])
+        self.speaker_combo.currentTextChanged.connect(self._on_speaker_changed)
+        form.addRow("Speaker Output:", self.speaker_combo)
+
+        self.speaker_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speaker_vol_slider.setRange(0, 255)
+        self.speaker_vol_slider.setValue(180)
+        self.speaker_vol_slider.sliderReleased.connect(self._on_speaker_vol_changed)
+        form.addRow("Speaker Volume:", self.speaker_vol_slider)
+
+        self.mic_mute_cb = QCheckBox("Enable controller microphone")
+        self.mic_mute_cb.setChecked(True)
+        self.mic_mute_cb.toggled.connect(self._on_mic_toggled)
+        form.addRow("Microphone:", self.mic_mute_cb)
+
+        self.mic_vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.mic_vol_slider.setRange(0, 255)
+        self.mic_vol_slider.setValue(180)
+        self.mic_vol_slider.sliderReleased.connect(self._on_mic_vol_changed)
+        form.addRow("Mic Volume:", self.mic_vol_slider)
+
+        layout.addWidget(audio_group)
+
+        atten_group = QGroupBox("Motor Attenuation (0 = Full, 7 = Quietest)")
+        atten_form = QFormLayout(atten_group)
+
+        self.rumble_atten_slider = QSlider(Qt.Orientation.Horizontal)
+        self.rumble_atten_slider.setRange(0, 7)
+        self.rumble_atten_slider.setValue(0)
+        atten_form.addRow("Rumble Attenuation:", self.rumble_atten_slider)
+
+        self.trig_atten_slider = QSlider(Qt.Orientation.Horizontal)
+        self.trig_atten_slider.setRange(0, 7)
+        self.trig_atten_slider.setValue(0)
+        atten_form.addRow("Trigger Attenuation:", self.trig_atten_slider)
+
+        apply_atten_btn = QPushButton("Apply Attenuation")
+        apply_atten_btn.setObjectName("primaryBtn")
+        apply_atten_btn.clicked.connect(self._on_apply_attenuation)
+        atten_form.addRow(apply_atten_btn)
+
+        layout.addWidget(atten_group)
+        layout.addStretch()
+        return tab
+
+    def _build_profiles_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        prof_group = QGroupBox("Saved Controller Profiles")
+        prof_layout = QVBoxLayout(prof_group)
+
+        self.profile_list = QListWidget()
+        self.profile_list.setMaximumHeight(180)
+        self._refresh_profile_list()
+        prof_layout.addWidget(self.profile_list)
+
+        btn_row = QHBoxLayout()
+        apply_btn = QPushButton("Apply Profile")
+        apply_btn.setObjectName("primaryBtn")
+        apply_btn.clicked.connect(self._on_apply_selected_profile)
+        btn_row.addWidget(apply_btn)
+
+        save_btn = QPushButton("Save Current As...")
+        save_btn.clicked.connect(self._on_save_profile)
+        btn_row.addWidget(save_btn)
+
+        del_btn = QPushButton("Delete")
+        del_btn.setObjectName("dangerBtn")
+        del_btn.clicked.connect(self._on_delete_profile)
+        btn_row.addWidget(del_btn)
+        prof_layout.addLayout(btn_row)
+
+        layout.addWidget(prof_group)
+        layout.addStretch()
+        return tab
+
+    def _build_power_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        auto_group = QGroupBox("Idle Auto Power-Off (Bluetooth)")
+        auto_layout = QVBoxLayout(auto_group)
+
+        self.auto_off_cb = QCheckBox("Turn off controller automatically when untouched")
+        self.auto_off_cb.setChecked(bool(self._settings.get("auto_off_enabled", True)))
+        self.auto_off_cb.toggled.connect(self._on_auto_off_changed)
+        auto_layout.addWidget(self.auto_off_cb)
+
+        time_row = QHBoxLayout()
+        time_row.addWidget(QLabel("Inactivity timeout (minutes):"))
+        self.auto_off_spin = QSpinBox()
+        self.auto_off_spin.setRange(1, 120)
+        self.auto_off_spin.setValue(int(self._settings.get("auto_off_minutes", 15)))  # type: ignore[arg-type]
+        self.auto_off_spin.valueChanged.connect(self._on_auto_off_changed)
+        time_row.addWidget(self.auto_off_spin)
+        time_row.addStretch()
+        auto_layout.addLayout(time_row)
+
+        self.idle_countdown_lbl = QLabel("Time until power-off: 15:00")
+        self.idle_countdown_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #4c8bf5;")
+        auto_layout.addWidget(self.idle_countdown_lbl)
+
+        reset_idle_btn = QPushButton("Reset Idle Timer")
+        reset_idle_btn.clicked.connect(self._reset_idle_timer)
+        auto_layout.addWidget(reset_idle_btn)
+
+        layout.addWidget(auto_group)
+
+        batt_group = QGroupBox("Battery Alerts && Lightbar Mode")
+        batt_layout = QVBoxLayout(batt_group)
+
+        self.low_batt_cb = QCheckBox("Notify when battery is low")
+        self.low_batt_cb.setChecked(bool(self._settings.get("low_battery_notify", True)))
+        self.low_batt_cb.toggled.connect(self._on_battery_prefs_changed)
+        batt_layout.addWidget(self.low_batt_cb)
+
+        thresh_row = QHBoxLayout()
+        thresh_row.addWidget(QLabel("Low battery threshold (%):"))
+        self.low_batt_spin = QSpinBox()
+        self.low_batt_spin.setRange(5, 50)
+        self.low_batt_spin.setValue(int(self._settings.get("low_battery_threshold", 20)))  # type: ignore[arg-type]
+        self.low_batt_spin.valueChanged.connect(self._on_battery_prefs_changed)
+        thresh_row.addWidget(self.low_batt_spin)
+        thresh_row.addStretch()
+        batt_layout.addLayout(thresh_row)
+
+        self.batt_color_cb = QCheckBox("Battery-color lightbar mode (Green / Amber / Red)")
+        self.batt_color_cb.setChecked(bool(self._settings.get("battery_color_mode", False)))
+        self.batt_color_cb.toggled.connect(self._on_battery_prefs_changed)
+        batt_layout.addWidget(self.batt_color_cb)
+
+        self.mic_batt_cb = QCheckBox("Mic LED battery indicator (flashes low, solid charging)")
+        self.mic_batt_cb.setChecked(bool(self._settings.get("mic_battery_mode", False)))
+        self.mic_batt_cb.toggled.connect(self._on_battery_prefs_changed)
+        batt_layout.addWidget(self.mic_batt_cb)
+
+        layout.addWidget(batt_group)
+
+        info_group = QGroupBox("Controller Hardware && Firmware")
+        info_layout = QVBoxLayout(info_group)
+        self.fw_info_lbl = QLabel("No controller selected.")
+        self.fw_info_lbl.setStyleSheet("font-family: monospace; font-size: 12px; color: #9aa5bc;")
+        self.fw_info_lbl.setWordWrap(True)
+        info_layout.addWidget(self.fw_info_lbl)
+        layout.addWidget(info_group)
+
+        layout.addStretch()
+        return tab
+
+    def _build_options_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(12)
+
+        startup_group = QGroupBox("Startup")
+        startup_layout = QVBoxLayout(startup_group)
+
+        self.autostart_cb = QCheckBox("Start Horizon Controller Manager on login")
+        self.autostart_cb.setChecked(AUTOSTART_PATH.exists())
+        self.autostart_cb.toggled.connect(self._on_autostart_changed)
+        startup_layout.addWidget(self.autostart_cb)
+
+        self.start_minimized_cb = QCheckBox("Start minimized in system tray")
+        self.start_minimized_cb.setChecked(bool(self._settings.get("start_minimized", True)))
+        self.start_minimized_cb.toggled.connect(self._on_autostart_changed)
+        startup_layout.addWidget(self.start_minimized_cb)
+
+        layout.addWidget(startup_group)
+
+        tray_group = QGroupBox("System Tray")
+        tray_layout = QVBoxLayout(tray_group)
+
+        self.tray_cb = QCheckBox("Keep running in system tray when window is closed")
+        self.tray_cb.setChecked(bool(self._settings.get("minimize_to_tray", True)))
+        self.tray_cb.toggled.connect(self._on_tray_pref_changed)
+        tray_layout.addWidget(self.tray_cb)
+
+        tray_style_row = QHBoxLayout()
+        tray_style_row.addWidget(QLabel("System tray icon:"))
+        self.tray_style_combo = QComboBox()
+        self.tray_style_combo.addItem("White (dark panel)", "white")
+        self.tray_style_combo.addItem("Black (light panel)", "black")
+        self.tray_style_combo.addItem("Color (App Logo)", "logo")
+        self.tray_style_combo.addItem("Custom...", "custom")
+        saved_tray = str(self._settings.get("tray_icon_style", "white"))
+        tray_idx = max(0, self.tray_style_combo.findData(saved_tray))
+        self.tray_style_combo.blockSignals(True)
+        self.tray_style_combo.setCurrentIndex(tray_idx)
+        self.tray_style_combo.blockSignals(False)
+        self.tray_style_combo.currentIndexChanged.connect(self._on_tray_style_changed)
+        tray_style_row.addWidget(self.tray_style_combo)
+        tray_style_row.addStretch()
+        tray_layout.addLayout(tray_style_row)
+
+        layout.addWidget(tray_group)
+
+        dsu_opt_group = QGroupBox("Motion Server")
+        dsu_opt_layout = QVBoxLayout(dsu_opt_group)
+        self.options_dsu_cb = QCheckBox("Enable DSU / CemuHook Motion Server")
+        self.options_dsu_cb.setChecked(bool(self._settings.get("dsu_enabled", True)))
+        self.options_dsu_cb.toggled.connect(self._on_options_dsu_toggled)
+        dsu_opt_layout.addWidget(self.options_dsu_cb)
+        layout.addWidget(dsu_opt_group)
+
+        deps_group = QGroupBox("System && Dependencies")
+        deps_layout = QVBoxLayout(deps_group)
+
+        top_deps = QHBoxLayout()
+        self.distro_lbl = QLabel("Distro: Detecting...")
+        self.distro_lbl.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        top_deps.addWidget(self.distro_lbl)
+        top_deps.addStretch()
+        recheck_btn = QPushButton("Re-check")
+        recheck_btn.clicked.connect(self._refresh_system_deps)
+        top_deps.addWidget(recheck_btn)
+        deps_layout.addLayout(top_deps)
+
+        self.deps_status_lbl = QLabel("")
+        self.deps_status_lbl.setStyleSheet("font-family: monospace; font-size: 12px;")
+        self.deps_status_lbl.setWordWrap(True)
+        deps_layout.addWidget(self.deps_status_lbl)
+
+        self.deps_fix_box = QPlainTextEdit()
+        self.deps_fix_box.setReadOnly(True)
+        self.deps_fix_box.setMaximumHeight(64)
+        self.deps_fix_box.setStyleSheet(
+            "background-color: #0b1220; border: 1px solid #334155; border-radius: 6px; font-family: monospace; font-size: 12px; color: #f0c674;"
+        )
+        deps_layout.addWidget(self.deps_fix_box)
+
+        self.copy_fix_btn = QPushButton("Copy Fix Command")
+        self.copy_fix_btn.clicked.connect(self._copy_fix_command)
+        deps_layout.addWidget(self.copy_fix_btn)
+
+        layout.addWidget(deps_group)
+        self._refresh_system_deps()
+        layout.addStretch()
+        return tab
+
+    def _build_about_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(14)
+        layout.setContentsMargins(20, 24, 20, 20)
+
+        if LOGO_PATH.exists():
+            logo_lbl = QLabel()
+            logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            logo_lbl.setPixmap(QIcon(str(LOGO_PATH)).pixmap(96, 96))
+            layout.addWidget(logo_lbl)
+
+        title_lbl = QLabel("Horizon Controller Manager")
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet("font-size: 20px; font-weight: bold; color: #f8fafc;")
+        layout.addWidget(title_lbl)
+
+        ver_lbl = QLabel(f"Version {__version__}")
+        ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ver_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #5eead4;")
+        layout.addWidget(ver_lbl)
+
+        desc_lbl = QLabel(
+            "Native Linux manager and input tester for Sony PS5 DualSense controllers.\n\n"
+            "• Live button, D-pad, analog stick, drift, circularity, trigger & touchpad testing\n"
+            "• Lightbar RGB, Horizon Aurora cycle, Player/Mic LEDs & saved profiles\n"
+            "• Adaptive trigger effects, left/right rumble testing & audio/mic controls\n"
+            "• Bluetooth 15-minute idle auto power-off & battery alerts\n"
+            "• Built-in CemuHook / DSU UDP motion server for emulators"
+        )
+        desc_lbl.setWordWrap(True)
+        desc_lbl.setStyleSheet(
+            "background-color: #0b1220; border: 1px solid #24324d; border-radius: 10px; "
+            "padding: 14px; color: #cbd5e1; line-height: 1.45;"
+        )
+        layout.addWidget(desc_lbl)
+
+        tech_lbl = QLabel("Powered by Python, PyQt6, evdev, dualsensectl & hid-playstation")
+        tech_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tech_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
+        layout.addWidget(tech_lbl)
+
+        layout.addStretch()
+        return tab
+
+    def _refresh_system_deps(self) -> None:
+        serial = self._active_device.serial if self._active_device else None
+        info = check_system_dependencies(serial)
+        self.distro_lbl.setText(f"Distro: {info['distro']}")
+
+        lines: List[str] = []
+        for name, ok, detail in info["checks"]:  # type: ignore[misc]
+            icon = "✓" if ok else "✗"
+            lines.append(f"{icon} {name}: {detail}")
+        self.deps_status_lbl.setText("\n".join(lines))
+
+        fix_cmd = str(info.get("fix_command", "")).strip()
+        has_fix = bool(fix_cmd)
+        self.deps_fix_box.setVisible(has_fix)
+        self.copy_fix_btn.setVisible(has_fix)
+        if has_fix:
+            self.deps_fix_box.setPlainText(fix_cmd)
+
+    def _copy_fix_command(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.deps_fix_box.toPlainText())
+            self.statusBar().showMessage("Copied fix command to clipboard")
+
+    def tray_available(self) -> bool:
+        return self._tray is not None
+
+    def _on_autostart_changed(self) -> None:
+        enabled = self.autostart_cb.isChecked()
+        minimized = self.start_minimized_cb.isChecked()
+        self._settings["start_minimized"] = minimized
+        self._save_settings()
+
+        if enabled:
+            try:
+                AUTOSTART_PATH.parent.mkdir(parents=True, exist_ok=True)
+                icon_target = LOGO_PATH
+                if str(LOGO_PATH).startswith("/tmp/") and LOGO_PATH.exists():
+                    persistent_icon = Path.home() / ".local" / "share" / "icons" / "horizon-controller-manager.svg"
+                    persistent_icon.parent.mkdir(parents=True, exist_ok=True)
+                    persistent_icon.write_text(LOGO_PATH.read_text())
+                    icon_target = persistent_icon
+                exec_cmd = f"{RUN_SCRIPT_PATH} --minimized" if minimized else str(RUN_SCRIPT_PATH)
+                AUTOSTART_PATH.write_text(
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Horizon Controller Manager\n"
+                    "Comment=Configure and test PS5 DualSense controller on Linux\n"
+                    f"Exec={exec_cmd}\n"
+                    f"Icon={icon_target}\n"
+                    "Terminal=false\n"
+                    "X-GNOME-Autostart-enabled=true\n"
+                )
+                self.statusBar().showMessage("Enabled start on login")
+            except Exception as exc:
+                self.statusBar().showMessage(f"Failed to enable autostart: {exc}")
+        else:
+            try:
+                if AUTOSTART_PATH.exists():
+                    AUTOSTART_PATH.unlink()
+                self.statusBar().showMessage("Disabled start on login")
+            except Exception as exc:
+                self.statusBar().showMessage(f"Failed to remove autostart: {exc}")
+
+    def _resolve_icon_path(self, style: str, custom_path: str) -> Path:
+        if style == "custom" and custom_path and Path(custom_path).exists():
+            return Path(custom_path)
+        if style == "black":
+            return TRAY_BLACK_PATH
+        if style == "white":
+            return TRAY_WHITE_PATH
+        return LOGO_PATH
+
+    def _get_tray_icon(self) -> QIcon:
+        style = str(self._settings.get("tray_icon_style", "white"))
+        custom = str(self._settings.get("tray_custom_icon", ""))
+        icon_path = self._resolve_icon_path(style, custom)
+        if icon_path.exists():
+            return QIcon(str(icon_path))
+        pix = QPixmap(32, 32)
+        pix.fill(QColor(255, 255, 255) if style == "white" else QColor(17, 17, 17))
+        return QIcon(pix)
+
+    def _apply_window_icon(self) -> None:
+        if LOGO_PATH.exists():
+            icon = QIcon(str(LOGO_PATH))
+            self.setWindowIcon(icon)
+            app = QApplication.instance()
+            if app is not None:
+                app.setWindowIcon(icon)
+
+    def _on_tray_style_changed(self) -> None:
+        style = str(self.tray_style_combo.currentData())
+        if style == "custom":
+            chosen, _ = QFileDialog.getOpenFileName(
+                self, "Choose System Tray Icon", str(Path.home()), "Icons (*.svg *.png *.ico)"
+            )
+            if not chosen:
+                prev = str(self._settings.get("tray_icon_style", "white"))
+                self.tray_style_combo.blockSignals(True)
+                self.tray_style_combo.setCurrentIndex(max(0, self.tray_style_combo.findData(prev)))
+                self.tray_style_combo.blockSignals(False)
+                return
+            self._settings["tray_custom_icon"] = chosen
+        self._settings["tray_icon_style"] = style
+        self._save_settings()
+        if self._tray is not None:
+            self._tray.setIcon(self._get_tray_icon())
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self._tray = QSystemTrayIcon(self._get_tray_icon(), self)
+        menu = QMenu()
+
+        self._tray_battery_act = QAction("Battery: --%", self)
+        self._tray_battery_act.setEnabled(False)
+        menu.addAction(self._tray_battery_act)
+        menu.addSeparator()
+
+        colors_menu = menu.addMenu("Color Presets")
+        aurora_act = QAction("Horizon Logo Scheme", self)
+        aurora_act.triggered.connect(lambda: self.horizon_aurora_btn.setChecked(True))
+        colors_menu.addAction(aurora_act)
+        colors_menu.addSeparator()
+        for name, rgb in COLOR_PRESETS:
+            act = QAction(name, self)
+            act.triggered.connect(lambda _c=False, r=rgb: self._on_preset_color(r))
+            colors_menu.addAction(act)
+
+        self._tray_profiles_menu = menu.addMenu("Profiles")
+        self._rebuild_tray_profiles_menu()
+
+        power_act = QAction("Power Off Controller", self)
+        power_act.triggered.connect(self._tray_power_off)
+        menu.addAction(power_act)
+        menu.addSeparator()
+
+        show_act = QAction("Show Horizon Controller Manager", self)
+        show_act.triggered.connect(self._show_from_tray)
+        menu.addAction(show_act)
+
+        quit_act = QAction("Quit", self)
+        quit_act.triggered.connect(self._quit_app)
+        menu.addAction(quit_act)
+
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.setToolTip("Horizon Controller Manager")
+        self._tray.show()
+
+    def _setup_timers(self) -> None:
+        # Battery & auto-connect poll every 3s
+        self._battery_timer = QTimer(self)
+        self._battery_timer.timeout.connect(self._poll_battery)
+        self._battery_timer.start(3_000)
+
+        # Idle countdown check every 1s
+        self._idle_timer = QTimer(self)
+        self._idle_timer.timeout.connect(self._check_idle_timeout)
+        self._idle_timer.start(1_000)
+
+        # Horizon logo animated LED cycle timer
+        self._aurora_timer = QTimer(self)
+        self._aurora_timer.timeout.connect(self._step_horizon_aurora)
+        if bool(self._settings.get("horizon_aurora_mode", False)):
+            self._start_aurora_timer()
+
+    def refresh_devices(self, apply_saved_color: bool = True) -> None:
+        self._stop_reader()
+        self._devices = list_controllers()
+
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        for dev in self._devices:
+            self.device_combo.addItem(f"{dev.serial} ({dev.connection})", dev.serial)
+        self.device_combo.blockSignals(False)
+
+        if self._devices:
+            self.device_combo.setCurrentIndex(0)
+            self._select_device(self._devices[0], apply_saved_color=apply_saved_color)
+        else:
+            self._active_device = None
+            self._dsu.update_device(None)
+            self.conn_badge.setText("No Controller Found")
+            self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #2d1f24; color: #f47067;")
+            self.battery_bar.setValue(0)
+            self.battery_bar.setFormat("--%")
+            self.battery_status_lbl.setText("")
+            self.fw_info_lbl.setText("Connect a PS5 DualSense controller via Bluetooth or USB and click Refresh.")
+            self.power_off_btn.setEnabled(False)
+            self.statusBar().showMessage("No DualSense controller detected")
+
+    def _on_device_selected(self, idx: int) -> None:
+        if 0 <= idx < len(self._devices):
+            self._select_device(self._devices[idx], apply_saved_color=True)
+
+    def _apply_saved_appearance(self, serial: str) -> None:
+        if self._active_device is None or self._active_device.serial != serial:
+            return
+        r, g, b = self._current_rgb
+        bright = self.brightness_slider.value()
+        set_lightbar(serial, r, g, b, bright)
+        set_player_leds(serial, int(self.player_leds_combo.currentData()))
+        set_mic_led(serial, self.mic_led_combo.currentText())
+
+    def _select_device(self, dev: ControllerDevice, apply_saved_color: bool) -> None:
+        self._stop_reader()
+        self._active_device = dev
+        self._dsu.update_device(dev)
+        self._reset_idle_timer()
+
+        self.conn_badge.setText(dev.connection)
+        self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #1c3326; color: #56d364;")
+        self.power_off_btn.setEnabled(dev.connection.lower() == "bluetooth")
+
+        self._update_battery_ui(dev.battery_level, dev.battery_status)
+        self.fw_info_lbl.setText(read_info(dev.serial))
+        self._update_udev_banner()
+
+        if apply_saved_color:
+            self._apply_saved_appearance(dev.serial)
+            # Re-apply after 800ms in case hid-playstation/udev finishes initializing after BT connect
+            QTimer.singleShot(800, lambda s=dev.serial: self._apply_saved_appearance(s))
+
+        if dev.gamepad_path or dev.touchpad_path or dev.motion_path:
+            self._reader = EvdevReaderWorker(dev.gamepad_path, dev.touchpad_path, dev.motion_path)
+            self._reader.state_updated.connect(self._on_input_state)
+            self._reader.motion_updated.connect(self._on_motion_state)
+            self._reader.activity_detected.connect(self._reset_idle_timer)
+            self._reader.device_disconnected.connect(self._on_evdev_disconnected)
+            self._reader.start()
+            self.statusBar().showMessage(f"Connected to {dev.serial} ({dev.connection})")
+        else:
+            self.statusBar().showMessage(f"Connected to {dev.serial} (evdev input device not found)")
+
+    def _stop_reader(self) -> None:
+        if self._reader is not None:
+            self._reader.stop()
+            self._reader.wait(500)
+            self._reader = None
+
+    def _on_evdev_disconnected(self, _reason: str) -> None:
+        self.statusBar().showMessage("Controller disconnected")
+        QTimer.singleShot(500, lambda: self.refresh_devices(apply_saved_color=False))
+
+    def _on_input_state(self, state: InputState) -> None:
+        self._dsu.update_input(state)
+        self.controller_widget.set_input_state(state)
+        t0 = state.touches.get(0, (False, 0, 0))
+        touch_str = f"({t0[1]}, {t0[2]})" if t0[0] else "--"
+        self.telem_label.setText(
+            f"LS: ({state.lx:3d}, {state.ly:3d})  |  "
+            f"RS: ({state.rx:3d}, {state.ry:3d})  |  "
+            f"L2: {state.l2:3d}  |  R2: {state.r2:3d}  |  Touch: {touch_str}"
+        )
+        ldrift = math.hypot((state.lx - 127.5) / 127.5, (state.ly - 127.5) / 127.5) * 100.0
+        rdrift = math.hypot((state.rx - 127.5) / 127.5, (state.ry - 127.5) / 127.5) * 100.0
+        self.drift_label.setText(f"LS Drift: {ldrift:.1f}%  |  RS Drift: {rdrift:.1f}%")
+
+    def _on_motion_state(self, motion: MotionState) -> None:
+        self._dsu.update_motion(motion)
+        self.tilt_bubble.set_accel(motion.ax, motion.ay, motion.az)
+        ax_g = motion.ax / 8192.0
+        ay_g = motion.ay / 8192.0
+        az_g = motion.az / 8192.0
+        self.accel_lbl.setText(f"X: {ax_g:+.2f} g\nY: {ay_g:+.2f} g\nZ: {az_g:+.2f} g")
+
+        for axis, raw in (("gx", motion.gx), ("gy", motion.gy), ("gz", motion.gz)):
+            dps = raw / 1024.0
+            self.gyro_bars[axis].setValue(max(-250, min(250, int(dps))))
+            self.gyro_val_lbls[axis].setText(f"{dps:+.1f} °/s")
+
+    def _poll_battery(self) -> None:
+        if self._active_device is None:
+            if list_controllers():
+                self.refresh_devices(apply_saved_color=True)
+            return
+        level, status = read_battery(self._active_device.serial)
+        self._update_battery_ui(level, status)
+
+    def _update_battery_ui(self, level: Optional[int], status: str) -> None:
+        if level is None:
+            self.battery_bar.setValue(0)
+            self.battery_bar.setFormat("--%")
+            self.battery_status_lbl.setText("")
+            return
+        self.battery_bar.setValue(level)
+        self.battery_bar.setFormat(f"{level}%")
+        if level <= 20:
+            chunk = "#d9383a"
+        elif level <= 50:
+            chunk = "#d29922"
+        else:
+            chunk = "#2ea043"
+        self.battery_bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {chunk}; border-radius: 5px; }}")
+        self.battery_status_lbl.setText(status.capitalize())
+        if self._tray_battery_act is not None:
+            self._tray_battery_act.setText(f"Battery: {level}% ({status.capitalize()})")
+        if self._tray:
+            self._tray.setToolTip(f"Horizon Controller Manager — Battery: {level}% ({status})")
+
+        # Low-battery notification
+        thresh = self.low_batt_spin.value()
+        if self.low_batt_cb.isChecked() and status not in ("charging", "full") and level <= thresh:
+            if not self._low_battery_notified:
+                self._low_battery_notified = True
+                if self._tray:
+                    self._tray.showMessage(
+                        "DualSense Low Battery",
+                        f"Controller battery is at {level}%.",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        4000,
+                    )
+        elif level > thresh or status in ("charging", "full"):
+            self._low_battery_notified = False
+
+        # Battery-color lightbar mode
+        if self.batt_color_cb.isChecked() and self._active_device is not None:
+            if level <= thresh:
+                rgb = (235, 45, 70)
+            elif level <= 50:
+                rgb = (255, 185, 25)
+            else:
+                rgb = (30, 205, 115)
+            if list(rgb) != self._current_rgb:
+                self._apply_lightbar(*rgb)
+
+        # Mic LED battery indicator mode
+        if self.mic_batt_cb.isChecked() and self._active_device is not None:
+            if status not in ("charging", "full") and level <= thresh:
+                mic_target = "pulse"
+            elif status in ("charging", "full"):
+                mic_target = "on"
+            else:
+                mic_target = "off"
+            if mic_target != self._last_mic_battery_state:
+                self._last_mic_battery_state = mic_target
+                set_mic_led(self._active_device.serial, mic_target)
+
+    def _reset_idle_timer(self) -> None:
+        self._last_activity_ts = time.monotonic()
+        self._auto_off_triggered = False
+
+    def _check_idle_timeout(self) -> None:
+        self._update_dsu_status()
+        if not self.auto_off_cb.isChecked() or self._active_device is None:
+            self.idle_countdown_lbl.setText("Auto power-off: Disabled" if not self.auto_off_cb.isChecked() else "No controller connected")
+            return
+
+        if self._active_device.connection.lower() != "bluetooth":
+            self.idle_countdown_lbl.setText("USB connected (auto power-off applies to Bluetooth)")
+            return
+
+        timeout_sec = self.auto_off_spin.value() * 60
+        elapsed = time.monotonic() - self._last_activity_ts
+        remaining = max(0, int(timeout_sec - elapsed))
+        mins, secs = divmod(remaining, 60)
+        self.idle_countdown_lbl.setText(f"Time until power-off: {mins:02d}:{secs:02d}")
+
+        if remaining == 0 and not self._auto_off_triggered:
+            self._auto_off_triggered = True
+            serial = self._active_device.serial
+            ok, msg = power_off_controller(serial)
+            if ok:
+                self.statusBar().showMessage(f"Controller {serial} powered off after inactivity")
+                if self._tray:
+                    self._tray.showMessage("Horizon Controller Manager", f"Turned off {serial} after {self.auto_off_spin.value()} min of inactivity.")
+                QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))
+            else:
+                self.statusBar().showMessage(f"Auto power-off failed: {msg}")
+
+    def _update_swatch(self) -> None:
+        r, g, b = self._current_rgb
+        self.color_swatch.setStyleSheet(
+            f"background-color: rgb({r}, {g}, {b}); border: 1px solid #4c566a; border-radius: 6px;"
+        )
+
+    def _on_pick_color(self) -> None:
+        initial = QColor(*self._current_rgb)
+        color = QColorDialog.getColor(initial, self, "Select DualSense Lightbar Color")
+        if color.isValid():
+            self._stop_aurora_mode()
+            self._apply_lightbar(color.red(), color.green(), color.blue())
+
+    def _on_preset_color(self, rgb: tuple[int, int, int]) -> None:
+        self._stop_aurora_mode()
+        self._apply_lightbar(rgb[0], rgb[1], rgb[2], disable=(rgb == (0, 0, 0)))
+
+    def _stop_aurora_mode(self) -> None:
+        if self.horizon_aurora_btn.isChecked():
+            self.horizon_aurora_btn.blockSignals(True)
+            self.horizon_aurora_btn.setChecked(False)
+            self.horizon_aurora_btn.blockSignals(False)
+        self._aurora_timer.stop()
+        self._settings["horizon_aurora_mode"] = False
+
+    def _start_aurora_timer(self) -> None:
+        serial = self._active_device.serial if self._active_device else None
+        sysfs_ok, _ = check_led_permissions(serial)
+        self._aurora_timer.start(200 if sysfs_ok else 1200)
+
+    def _on_horizon_aurora_toggled(self, enabled: bool) -> None:
+        self._settings["horizon_aurora_mode"] = enabled
+        self._save_settings()
+        if enabled:
+            self._start_aurora_timer()
+            self._step_horizon_aurora()
+            self.statusBar().showMessage("Horizon Logo LED cycle enabled")
+        else:
+            self._aurora_timer.stop()
+            self.statusBar().showMessage("Horizon Logo LED cycle stopped")
+
+    def _step_horizon_aurora(self) -> None:
+        if not self.horizon_aurora_btn.isChecked():
+            self._aurora_timer.stop()
+            return
+        stops = [(45, 212, 191), (56, 189, 248), (168, 85, 247), (45, 212, 191)]
+        self._aurora_phase = (self._aurora_phase + 0.03) % 1.0
+        scaled = self._aurora_phase * 3.0
+        idx = int(scaled) % 3
+        frac = scaled - int(scaled)
+        c1, c2 = stops[idx], stops[idx + 1]
+        r = int(c1[0] + (c2[0] - c1[0]) * frac)
+        g = int(c1[1] + (c2[1] - c1[1]) * frac)
+        b = int(c1[2] + (c2[2] - c1[2]) * frac)
+        self._apply_lightbar(r, g, b)
+
+    def _on_brightness_changed(self, value: int) -> None:
+        self.brightness_val_lbl.setText(str(value))
+        self._settings["brightness"] = value
+        self._save_settings()
+        r, g, b = self._current_rgb
+        if self._active_device:
+            set_lightbar(self._active_device.serial, r, g, b, value)
+
+    def _apply_lightbar(self, r: int, g: int, b: int, disable: bool = False) -> None:
+        self._current_rgb = [r, g, b]
+        self._settings["rgb"] = self._current_rgb
+        self._save_settings()
+        self._update_swatch()
+        self.controller_widget.set_lightbar_color(r, g, b)
+
+        if self._active_device:
+            if disable:
+                ok, msg = set_lightbar(self._active_device.serial, 0, 0, 0, 0)
+            else:
+                ok, msg = set_lightbar(self._active_device.serial, r, g, b, self.brightness_slider.value())
+            self.statusBar().showMessage("Lightbar updated" if ok else f"Lightbar error: {msg}")
+
+    def _on_player_leds_changed(self, _idx: int) -> None:
+        num = int(self.player_leds_combo.currentData())
+        self._settings["player_leds"] = num
+        self._save_settings()
+        if self._active_device:
+            ok, msg = set_player_leds(self._active_device.serial, num)
+            self.statusBar().showMessage(f"Player LEDs set to {num}" if ok else f"Error: {msg}")
+
+    def _on_mic_led_changed(self, state: str) -> None:
+        self._settings["mic_led"] = state
+        self._save_settings()
+        if self._active_device:
+            ok, msg = set_mic_led(self._active_device.serial, state)
+            self.statusBar().showMessage(f"Mic LED set to {state}" if ok else f"Error: {msg}")
+
+    def _on_apply_trigger(self) -> None:
+        if not self._active_device:
+            return
+        side = self.trig_side_combo.currentText()
+        mode = self.trig_mode_combo.currentText()
+        pos = self.trig_pos_slider.value()
+        strength = self.trig_strength_slider.value()
+
+        if mode == "off":
+            params: List[int] = []
+        elif mode == "feedback":
+            params = [pos, strength]
+        elif mode == "weapon":
+            start = min(pos, 7)
+            stop = min(9, start + 3)
+            params = [start, stop, strength]
+        elif mode == "bow":
+            start = min(pos, 7)
+            stop = min(9, start + 3)
+            params = [start, stop, strength, strength]
+        else:  # vibration
+            params = [pos, strength, 20]
+
+        ok, msg = set_trigger_effect(self._active_device.serial, side, mode, params)
+        self.statusBar().showMessage(f"Trigger ({side}) set to {mode}" if ok else f"Trigger error: {msg}")
+
+    def _on_reset_trigger(self) -> None:
+        if not self._active_device:
+            return
+        ok, msg = set_trigger_effect(self._active_device.serial, "both", "off", [])
+        self.statusBar().showMessage("Adaptive triggers reset" if ok else f"Trigger error: {msg}")
+
+    def _on_test_rumble(self, strong: int = 0x8000, weak: int = 0x8000, label: str = "Both") -> None:
+        if not self._active_device or not self._active_device.gamepad_path:
+            self.statusBar().showMessage("No gamepad device available for rumble")
+            return
+        ok = trigger_rumble(self._active_device.gamepad_path, strong=strong, weak=weak)
+        self.statusBar().showMessage(f"Rumble test ({label}) played" if ok else "Rumble test failed")
+
+    def _on_options_dsu_toggled(self, checked: bool) -> None:
+        if self.dsu_cb.isChecked() != checked:
+            self.dsu_cb.setChecked(checked)
+
+    def _on_dsu_changed(self) -> None:
+        enabled = self.dsu_cb.isChecked()
+        if hasattr(self, "options_dsu_cb") and self.options_dsu_cb.isChecked() != enabled:
+            self.options_dsu_cb.blockSignals(True)
+            self.options_dsu_cb.setChecked(enabled)
+            self.options_dsu_cb.blockSignals(False)
+        self._settings["dsu_enabled"] = enabled
+        self._settings["dsu_host"] = self.dsu_host_edit.text().strip() or "127.0.0.1"
+        self._settings["dsu_port"] = self.dsu_port_spin.value()
+        self._save_settings()
+        self._sync_dsu_server()
+
+    def _sync_dsu_server(self) -> None:
+        if self.dsu_cb.isChecked():
+            host = self.dsu_host_edit.text().strip() or "127.0.0.1"
+            port = self.dsu_port_spin.value()
+            ok, msg = self._dsu.start(host, port)
+            if not ok:
+                self.dsu_status_lbl.setStyleSheet("color: #f47067; font-size: 12px;")
+                self.dsu_status_lbl.setText(f"Error: {msg}")
+                return
+        else:
+            self._dsu.stop()
+        self._update_dsu_status()
+
+    def _update_dsu_status(self) -> None:
+        if self._dsu.is_running():
+            clients = self._dsu.subscriber_count()
+            self.dsu_status_lbl.setStyleSheet("color: #56d364; font-size: 12px; font-weight: 600;")
+            self.dsu_status_lbl.setText(
+                f"Running on {self._dsu.host}:{self._dsu.port} • {clients} client(s) connected"
+            )
+        else:
+            self.dsu_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+            self.dsu_status_lbl.setText("Stopped")
+
+    def _on_auto_off_changed(self) -> None:
+        self._settings["auto_off_enabled"] = self.auto_off_cb.isChecked()
+        self._settings["auto_off_minutes"] = self.auto_off_spin.value()
+        self._save_settings()
+        self._reset_idle_timer()
+
+    def _on_battery_prefs_changed(self) -> None:
+        self._settings["low_battery_notify"] = self.low_batt_cb.isChecked()
+        self._settings["low_battery_threshold"] = self.low_batt_spin.value()
+        self._settings["battery_color_mode"] = self.batt_color_cb.isChecked()
+        self._settings["mic_battery_mode"] = self.mic_batt_cb.isChecked()
+        self._save_settings()
+        if not self.mic_batt_cb.isChecked() and self._last_mic_battery_state is not None:
+            self._last_mic_battery_state = None
+            if self._active_device is not None:
+                set_mic_led(self._active_device.serial, self.mic_led_combo.currentText())
+        self._poll_battery()
+
+    def _on_speaker_changed(self, state: str) -> None:
+        if self._active_device:
+            ok, msg = set_speaker_state(self._active_device.serial, state)
+            self.statusBar().showMessage(f"Speaker output: {state}" if ok else f"Speaker error: {msg}")
+
+    def _on_speaker_vol_changed(self) -> None:
+        if self._active_device:
+            vol = self.speaker_vol_slider.value()
+            ok, msg = set_volume(self._active_device.serial, vol)
+            self.statusBar().showMessage(f"Speaker volume: {vol}" if ok else f"Volume error: {msg}")
+
+    def _on_mic_toggled(self, enabled: bool) -> None:
+        if self._active_device:
+            ok, msg = set_microphone_state(self._active_device.serial, enabled)
+            self.statusBar().showMessage("Microphone enabled" if (ok and enabled) else ("Microphone muted" if ok else f"Mic error: {msg}"))
+
+    def _on_mic_vol_changed(self) -> None:
+        if self._active_device:
+            vol = self.mic_vol_slider.value()
+            ok, msg = set_microphone_volume(self._active_device.serial, vol)
+            self.statusBar().showMessage(f"Mic volume: {vol}" if ok else f"Mic volume error: {msg}")
+
+    def _on_apply_attenuation(self) -> None:
+        if self._active_device:
+            r_att = self.rumble_atten_slider.value()
+            t_att = self.trig_atten_slider.value()
+            ok, msg = set_attenuation(self._active_device.serial, r_att, t_att)
+            self.statusBar().showMessage(f"Attenuation set (Rumble={r_att}, Trigger={t_att})" if ok else f"Error: {msg}")
+
+    def _get_profiles(self) -> Dict[str, Dict[str, object]]:
+        profs = self._settings.get("profiles")
+        if isinstance(profs, dict) and profs:
+            return profs  # type: ignore[return-value]
+        return dict(DEFAULT_PROFILES)
+
+    def _refresh_profile_list(self) -> None:
+        self.profile_list.clear()
+        for name in self._get_profiles():
+            self.profile_list.addItem(name)
+        if self.profile_list.count() > 0:
+            self.profile_list.setCurrentRow(0)
+
+    def _rebuild_tray_profiles_menu(self) -> None:
+        if self._tray_profiles_menu is None:
+            return
+        self._tray_profiles_menu.clear()
+        for name in self._get_profiles():
+            act = QAction(name, self)
+            act.triggered.connect(lambda _c=False, n=name: self._apply_profile(n))
+            self._tray_profiles_menu.addAction(act)
+
+    def _apply_profile(self, name: str) -> None:
+        prof = self._get_profiles().get(name)
+        if not prof:
+            return
+        rgb = prof.get("rgb", [45, 212, 191])
+        bright = int(prof.get("brightness", 255))  # type: ignore[arg-type]
+        pled = int(prof.get("player_leds", 1))  # type: ignore[arg-type]
+        self.brightness_slider.blockSignals(True)
+        self.brightness_slider.setValue(bright)
+        self.brightness_slider.blockSignals(False)
+        self.brightness_val_lbl.setText(str(bright))
+
+        self.player_leds_combo.setCurrentIndex(max(0, min(7, pled)))
+        self._apply_lightbar(int(rgb[0]), int(rgb[1]), int(rgb[2]), disable=(rgb == [0, 0, 0]))  # type: ignore[index]
+
+        self.trig_side_combo.setCurrentText(str(prof.get("trigger_side", "both")))
+        self.trig_mode_combo.setCurrentText(str(prof.get("trigger_mode", "off")))
+        self.trig_pos_slider.setValue(int(prof.get("trigger_pos", 2)))  # type: ignore[arg-type]
+        self.trig_strength_slider.setValue(int(prof.get("trigger_strength", 6)))  # type: ignore[arg-type]
+        self._on_apply_trigger()
+
+        self.rumble_atten_slider.setValue(int(prof.get("rumble_atten", 0)))  # type: ignore[arg-type]
+        self.trig_atten_slider.setValue(int(prof.get("trigger_atten", 0)))  # type: ignore[arg-type]
+        self._on_apply_attenuation()
+        self.statusBar().showMessage(f"Applied profile: {name}")
+
+    def _on_apply_selected_profile(self) -> None:
+        item = self.profile_list.currentItem()
+        if item is not None:
+            self._apply_profile(item.text())
+
+    def _on_save_profile(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save Profile", "Profile name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        profs = dict(self._get_profiles())
+        profs[name] = {
+            "rgb": list(self._current_rgb),
+            "brightness": self.brightness_slider.value(),
+            "player_leds": int(self.player_leds_combo.currentData()),
+            "trigger_side": self.trig_side_combo.currentText(),
+            "trigger_mode": self.trig_mode_combo.currentText(),
+            "trigger_pos": self.trig_pos_slider.value(),
+            "trigger_strength": self.trig_strength_slider.value(),
+            "rumble_atten": self.rumble_atten_slider.value(),
+            "trigger_atten": self.trig_atten_slider.value(),
+        }
+        self._settings["profiles"] = profs
+        self._save_settings()
+        self._refresh_profile_list()
+        self._rebuild_tray_profiles_menu()
+        self.statusBar().showMessage(f"Saved profile: {name}")
+
+    def _on_delete_profile(self) -> None:
+        item = self.profile_list.currentItem()
+        if item is None:
+            return
+        name = item.text()
+        profs = dict(self._get_profiles())
+        if name in profs and len(profs) > 1:
+            del profs[name]
+            self._settings["profiles"] = profs
+            self._save_settings()
+            self._refresh_profile_list()
+            self._rebuild_tray_profiles_menu()
+            self.statusBar().showMessage(f"Deleted profile: {name}")
+
+    def _tray_power_off(self) -> None:
+        if self._active_device:
+            ok, msg = power_off_controller(self._active_device.serial)
+            self.statusBar().showMessage("Controller powered off" if ok else f"Power off failed: {msg}")
+            if ok:
+                QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))
+
+    def _on_tray_pref_changed(self) -> None:
+        self._settings["minimize_to_tray"] = self.tray_cb.isChecked()
+        self._save_settings()
+
+    def _on_power_off_clicked(self) -> None:
+        if not self._active_device:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Power Off Controller",
+            f"Turn off DualSense controller {self._active_device.serial} now?",
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            ok, msg = power_off_controller(self._active_device.serial)
+            self.statusBar().showMessage("Controller powered off" if ok else f"Power off failed: {msg}")
+            if ok:
+                QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))
+
+    def _update_udev_banner(self) -> bool:
+        serial = self._active_device.serial if self._active_device else None
+        ok, msg = check_led_permissions(serial)
+        if ok:
+            self.udev_banner.setVisible(False)
+        else:
+            self.udev_banner.setVisible(True)
+            self.udev_banner.setStyleSheet(
+                "background-color: #2c2416; border: 1px solid #8a6420; border-radius: 8px; padding: 6px;"
+            )
+            self.udev_status_lbl.setStyleSheet("border: none; color: #f0c674; font-weight: 600;")
+            self.udev_status_lbl.setText(f"⚠ {msg}")
+            self.install_udev_btn.setVisible(True)
+        return ok
+
+    def _check_led_permissions_startup(self) -> None:
+        if self._update_udev_banner():
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("LED Permissions Required")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("Horizon Controller Manager needs a udev rule to change the PS5 controller's lightbar colors.")
+        box.setInformativeText(
+            "This installs /etc/udev/rules.d/70-dualsense-leds.rules so your user can control the controller's RGB LEDs."
+        )
+        install_btn = box.addButton("Install Now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == install_btn:
+            self._on_install_udev_rules()
+
+    def _on_install_udev_rules(self) -> None:
+        ok, msg = install_udev_rules_gui()
+        if ok:
+            self._update_udev_banner()
+            if self._active_device:
+                r, g, b = self._current_rgb
+                set_lightbar(self._active_device.serial, r, g, b, self.brightness_slider.value())
+            self.statusBar().showMessage("LED udev rules installed and applied")
+        else:
+            QMessageBox.warning(
+                self,
+                "udev Installation Failed",
+                f"Could not install udev rules automatically:\n{msg}\n\n"
+                "You can run install_udev_rules.sh in a terminal instead.",
+            )
+
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible():
+                self.hide()
+            else:
+                self._show_from_tray()
+
+    def _quit_app(self) -> None:
+        self._stop_reader()
+        self._dsu.stop()
+        if self._tray:
+            self._tray.hide()
+        from PyQt6.QtWidgets import QApplication
+        QApplication.quit()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._tray and self.tray_cb.isChecked():
+            event.ignore()
+            self.hide()
+            return
+        self._stop_reader()
+        self._dsu.stop()
+        super().closeEvent(event)
