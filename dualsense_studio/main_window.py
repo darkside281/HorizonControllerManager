@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import QPointF, Qt, QTimer
+from PyQt6.QtCore import QPointF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -272,6 +272,138 @@ DEFAULT_PROFILES: Dict[str, Dict[str, object]] = {
 }
 
 
+class _ControllerRingWidget(QWidget):
+    """Circular status ring with controller icon and online dot."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(52, 52)
+        self._ring_color = QColor("#22c55e")
+        self._connected = True
+        self._icon = QIcon(str(TRAY_WHITE_PATH)) if TRAY_WHITE_PATH.exists() else QIcon()
+
+    def set_status(self, ring_color: QColor, connected: bool) -> None:
+        self._ring_color = ring_color
+        self._connected = connected
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        r = 21.0
+
+        p.setPen(QPen(self._ring_color, 3.0))
+        p.setBrush(QColor("#0b1220"))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+        if not self._icon.isNull():
+            pix = self._icon.pixmap(26, 26)
+            p.drawPixmap(int(cx - 13), int(cy - 13), pix)
+
+        if self._connected:
+            p.setPen(QPen(QColor("#0f172a"), 1.5))
+            p.setBrush(QColor("#22c55e"))
+            p.drawEllipse(QPointF(cx + 15, cy + 15), 4.5, 4.5)
+
+
+class ControllerCard(QFrame):
+    """Top-bar controller status card with ring icon, profile, battery, and power-off."""
+
+    clicked = pyqtSignal(str)
+    power_off_requested = pyqtSignal(str)
+
+    def __init__(self, device: Optional[ControllerDevice], profile_name: str, selected: bool, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._serial = device.serial if device else ""
+        self.setCursor(Qt.CursorShape.PointingHandCursor if device else Qt.CursorShape.ArrowCursor)
+        self.setMinimumWidth(330)
+        self.setMaximumHeight(74)
+
+        border_col = "#38bdf8" if selected else "#24324d"
+        bg_col = "#131d33" if selected else "#0f172a"
+        self.setStyleSheet(
+            f"ControllerCard {{ background-color: {bg_col}; border: 1px solid {border_col}; border-radius: 12px; }}"
+        )
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 8, 10, 8)
+        row.setSpacing(10)
+
+        accent = QFrame()
+        accent.setFixedSize(4, 42)
+        accent.setStyleSheet(
+            f"background-color: {'#a855f7' if selected else 'transparent'}; border-radius: 2px;"
+        )
+        row.addWidget(accent)
+
+        self.ring = _ControllerRingWidget()
+        row.addWidget(self.ring)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(1)
+        info_col.setContentsMargins(0, 0, 0, 0)
+
+        self.title_lbl = QLabel(device.name if device else "No Controller Connected")
+        self.title_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
+        info_col.addWidget(self.title_lbl)
+
+        self.profile_lbl = QLabel(profile_name if device else "Connect via Bluetooth or USB")
+        self.profile_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #c084fc;")
+        info_col.addWidget(self.profile_lbl)
+
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setStyleSheet("font-size: 11px; color: #94a3b8; font-family: monospace;")
+        info_col.addWidget(self.meta_lbl)
+
+        row.addLayout(info_col, stretch=1)
+
+        self.power_btn = QPushButton("⏻")
+        self.power_btn.setFixedSize(34, 34)
+        self.power_btn.setToolTip("Power Off Controller (Bluetooth)")
+        self.power_btn.setStyleSheet(
+            "QPushButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 8px; "
+            "color: #f43f5e; font-size: 15px; padding: 0px; }"
+            "QPushButton:hover { background-color: #3b1725; border-color: #f43f5e; }"
+            "QPushButton:disabled { color: #475569; border-color: #1e293b; }"
+        )
+        self.power_btn.clicked.connect(lambda: self.power_off_requested.emit(self._serial))
+        row.addWidget(self.power_btn)
+
+        if device is not None:
+            self.update_status(device.battery_level, device.battery_status, device.connection, profile_name)
+        else:
+            self.ring.set_status(QColor("#475569"), False)
+            self.meta_lbl.setText("Waiting for DualSense controller...")
+            self.power_btn.setEnabled(False)
+
+    def update_status(self, level: Optional[int], status: str, connection: str, profile_name: str) -> None:
+        self.profile_lbl.setText(profile_name)
+        if level is None:
+            ring_col = QColor("#38bdf8")
+            batt_txt = "--%"
+        elif level <= 20:
+            ring_col = QColor("#ef4444")
+            batt_txt = f"{level}%"
+        elif level <= 50:
+            ring_col = QColor("#eab308")
+            batt_txt = f"{level}%"
+        else:
+            ring_col = QColor("#22c55e")
+            batt_txt = f"{level}%"
+
+        self.ring.set_status(ring_col, True)
+        conn_icon = "ᛒ BT" if connection.lower() == "bluetooth" else "USB"
+        charge_icon = "⚡ " if status in ("charging", "full") else ""
+        self.meta_lbl.setText(f"{self._serial.upper()}  •  {conn_icon}  •  {charge_icon}{batt_txt}")
+        self.power_btn.setEnabled(connection.lower() == "bluetooth")
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if self._serial:
+            self.clicked.emit(self._serial)
+        super().mousePressEvent(event)
+
+
 class TiltBubbleWidget(QWidget):
     """2D spirit-level / tilt visualizer driven by DualSense accelerometer axes."""
 
@@ -320,6 +452,8 @@ class MainWindow(QMainWindow):
 
         self._devices: List[ControllerDevice] = []
         self._active_device: Optional[ControllerDevice] = None
+        self._active_profile_name = "Default Profile"
+        self._cards: Dict[str, ControllerCard] = {}
         self._reader: Optional[EvdevReaderWorker] = None
         self._last_activity_ts: float = time.monotonic()
         self._auto_off_triggered = False
@@ -394,46 +528,25 @@ class MainWindow(QMainWindow):
 
         # --- Top Bar ---
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(10)
+
+        brand_col = QHBoxLayout()
         if LOGO_PATH.exists():
             logo_lbl = QLabel()
             logo_lbl.setPixmap(QIcon(str(LOGO_PATH)).pixmap(34, 34))
-            top_bar.addWidget(logo_lbl)
-        title_lbl = QLabel("<b>Horizon Controller Manager</b>")
-        title_lbl.setStyleSheet("font-size: 15px; color: #f8fafc; margin-right: 10px;")
-        top_bar.addWidget(title_lbl)
+            brand_col.addWidget(logo_lbl)
+        title_lbl = QLabel("<b>Horizon<br>Controller Manager</b>")
+        title_lbl.setStyleSheet("font-size: 13px; color: #f8fafc; margin-right: 6px;")
+        brand_col.addWidget(title_lbl)
+        top_bar.addLayout(brand_col)
 
-        top_bar.addWidget(QLabel("<b>Controller:</b>"))
-
-        self.device_combo = QComboBox()
-        self.device_combo.setMinimumWidth(260)
-        self.device_combo.currentIndexChanged.connect(self._on_device_selected)
-        top_bar.addWidget(self.device_combo)
+        self.cards_layout = QHBoxLayout()
+        self.cards_layout.setSpacing(10)
+        top_bar.addLayout(self.cards_layout, stretch=1)
 
         refresh_btn = QPushButton("Refresh")
-        refresh_btn.clicked.connect(lambda: self.refresh_devices(apply_saved_color=False))
+        refresh_btn.clicked.connect(lambda: self.refresh_devices(apply_saved_color=True))
         top_bar.addWidget(refresh_btn)
-
-        self.conn_badge = QLabel("Disconnected")
-        self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #232836; color: #9aa5bc;")
-        top_bar.addWidget(self.conn_badge)
-
-        top_bar.addStretch()
-
-        top_bar.addWidget(QLabel("<b>Battery:</b>"))
-        self.battery_bar = QProgressBar()
-        self.battery_bar.setRange(0, 100)
-        self.battery_bar.setValue(0)
-        self.battery_bar.setFixedWidth(150)
-        self.battery_bar.setFormat("--%")
-        top_bar.addWidget(self.battery_bar)
-
-        self.battery_status_lbl = QLabel("")
-        top_bar.addWidget(self.battery_status_lbl)
-
-        self.power_off_btn = QPushButton("Power Off")
-        self.power_off_btn.setObjectName("dangerBtn")
-        self.power_off_btn.clicked.connect(self._on_power_off_clicked)
-        top_bar.addWidget(self.power_off_btn)
 
         main_layout.addLayout(top_bar)
 
@@ -1281,30 +1394,48 @@ class MainWindow(QMainWindow):
         if bool(self._settings.get("horizon_aurora_mode", False)):
             self._start_aurora_timer()
 
+    def _rebuild_controller_cards(self) -> None:
+        while self.cards_layout.count():
+            item = self.cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._cards.clear()
+
+        if not self._devices:
+            empty_card = ControllerCard(None, "", False)
+            self.cards_layout.addWidget(empty_card)
+            self.cards_layout.addStretch()
+            return
+
+        active_serial = self._active_device.serial if self._active_device else self._devices[0].serial
+        for dev in self._devices:
+            card = ControllerCard(dev, self._active_profile_name, dev.serial == active_serial)
+            card.clicked.connect(self._on_card_clicked)
+            card.power_off_requested.connect(self._on_power_off_serial)
+            self._cards[dev.serial] = card
+            self.cards_layout.addWidget(card)
+        self.cards_layout.addStretch()
+
+    def _on_card_clicked(self, serial: str) -> None:
+        for dev in self._devices:
+            if dev.serial == serial:
+                self._select_device(dev, apply_saved_color=True)
+                self._rebuild_controller_cards()
+                return
+
     def refresh_devices(self, apply_saved_color: bool = True) -> None:
         self._stop_reader()
         self._devices = list_controllers()
 
-        self.device_combo.blockSignals(True)
-        self.device_combo.clear()
-        for dev in self._devices:
-            self.device_combo.addItem(f"{dev.serial} ({dev.connection})", dev.serial)
-        self.device_combo.blockSignals(False)
-
         if self._devices:
-            self.device_combo.setCurrentIndex(0)
             self._select_device(self._devices[0], apply_saved_color=apply_saved_color)
         else:
             self._active_device = None
             self._dsu.update_device(None)
-            self.conn_badge.setText("No Controller Found")
-            self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #2d1f24; color: #f47067;")
-            self.battery_bar.setValue(0)
-            self.battery_bar.setFormat("--%")
-            self.battery_status_lbl.setText("")
             self.fw_info_lbl.setText("Connect a PS5 DualSense controller via Bluetooth or USB and click Refresh.")
-            self.power_off_btn.setEnabled(False)
             self.statusBar().showMessage("No DualSense controller detected")
+        self._rebuild_controller_cards()
 
     def _on_device_selected(self, idx: int) -> None:
         if 0 <= idx < len(self._devices):
@@ -1370,10 +1501,6 @@ class MainWindow(QMainWindow):
         self._load_controller_appearance(dev.serial)
         self._save_controller_appearance()
         self._save_settings()
-
-        self.conn_badge.setText(dev.connection)
-        self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #1c3326; color: #56d364;")
-        self.power_off_btn.setEnabled(dev.connection.lower() == "bluetooth")
 
         self._update_battery_ui(dev.battery_level, dev.battery_status)
         self.fw_info_lbl.setText(read_info(dev.serial))
@@ -1442,20 +1569,11 @@ class MainWindow(QMainWindow):
 
     def _update_battery_ui(self, level: Optional[int], status: str) -> None:
         if level is None:
-            self.battery_bar.setValue(0)
-            self.battery_bar.setFormat("--%")
-            self.battery_status_lbl.setText("")
             return
-        self.battery_bar.setValue(level)
-        self.battery_bar.setFormat(f"{level}%")
-        if level <= 20:
-            chunk = "#d9383a"
-        elif level <= 50:
-            chunk = "#d29922"
-        else:
-            chunk = "#2ea043"
-        self.battery_bar.setStyleSheet(f"QProgressBar::chunk {{ background-color: {chunk}; border-radius: 5px; }}")
-        self.battery_status_lbl.setText(status.capitalize())
+        if self._active_device is not None and self._active_device.serial in self._cards:
+            self._cards[self._active_device.serial].update_status(
+                level, status, self._active_device.connection, self._active_profile_name
+            )
         if self._tray_battery_act is not None:
             self._tray_battery_act.setText(f"Battery: {level}% ({status.capitalize()})")
         if self._tray:
@@ -1800,6 +1918,9 @@ class MainWindow(QMainWindow):
         self.rumble_atten_slider.setValue(int(prof.get("rumble_atten", 0)))  # type: ignore[arg-type]
         self.trig_atten_slider.setValue(int(prof.get("trigger_atten", 0)))  # type: ignore[arg-type]
         self._on_apply_attenuation()
+        self._active_profile_name = name if "Profile" in name else f"{name} Profile"
+        if self._active_device is not None and self._active_device.serial in self._cards:
+            self._cards[self._active_device.serial].profile_lbl.setText(self._active_profile_name)
         self.statusBar().showMessage(f"Applied profile: {name}")
 
     def _on_apply_selected_profile(self) -> None:
@@ -1855,16 +1976,16 @@ class MainWindow(QMainWindow):
         self._settings["minimize_to_tray"] = self.tray_cb.isChecked()
         self._save_settings()
 
-    def _on_power_off_clicked(self) -> None:
-        if not self._active_device:
+    def _on_power_off_serial(self, serial: str) -> None:
+        if not serial:
             return
         reply = QMessageBox.question(
             self,
             "Power Off Controller",
-            f"Turn off DualSense controller {self._active_device.serial} now?",
+            f"Turn off DualSense controller {serial} now?",
         )
         if reply == QMessageBox.StandardButton.Yes:
-            ok, msg = power_off_controller(self._active_device.serial)
+            ok, msg = power_off_controller(serial)
             self.statusBar().showMessage("Controller powered off" if ok else f"Power off failed: {msg}")
             if ok:
                 QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))

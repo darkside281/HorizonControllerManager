@@ -24,6 +24,7 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 class ControllerDevice:
     serial: str
     connection: str  # "Bluetooth" or "USB"
+    name: str = "DualSense Wireless Controller"
     battery_level: Optional[int] = None
     battery_status: str = "unknown"
     firmware_info: str = ""
@@ -130,6 +131,7 @@ def list_controllers() -> List[ControllerDevice]:
                         entry["motion"] = path
                     else:
                         entry["gamepad"] = path
+                        entry["name"] = dev.name
             except Exception:
                 continue
     except Exception:
@@ -140,6 +142,8 @@ def list_controllers() -> List[ControllerDevice]:
         dev.gamepad_path = paths.get("gamepad")
         dev.touchpad_path = paths.get("touchpad")
         dev.motion_path = paths.get("motion")
+        if "name" in paths:
+            dev.name = paths["name"]
         level, status = read_battery(dev.serial)
         dev.battery_level = level
         dev.battery_status = status
