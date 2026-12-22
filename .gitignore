@@ -5,4 +5,7 @@ build/
 dist/
 *.spec
 *.AppImage
+*.flatpak
+flatpak-repo/
+.flatpak-builder/
 .DS_Store

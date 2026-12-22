@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Horizon Controller Manager
+Comment=Configure and test PS5 DualSense controller on Linux
+Exec=horizon-controller-manager
+Icon=io.github.darkside281.HorizonControllerManager
+Terminal=false
+Categories=Utility;HardwareSettings;
+Keywords=PS5;DualSense;Controller;Gamepad;Battery;

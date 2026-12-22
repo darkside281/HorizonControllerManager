@@ -1,0 +1,29 @@
+app-id: io.github.darkside281.HorizonControllerManager
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: horizon-controller-manager
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --device=all
+  - --filesystem=/sys/class/leds:rw
+  - --filesystem=/sys/class/power_supply:ro
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: horizon-controller-manager
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/bin /app/lib /app/opt/horizon /app/share/applications /app/share/icons/hicolor/scalable/apps
+      - cp -a bundle/* /app/opt/horizon/
+      - install -Dm755 libhidapi-hidraw.so.0 /app/lib/libhidapi-hidraw.so.0
+      - install -Dm755 dualsensectl /app/bin/dualsensectl
+      - ln -s /app/opt/horizon/dualsense-studio /app/bin/horizon-controller-manager
+      - install -Dm644 flatpak/io.github.darkside281.HorizonControllerManager.desktop /app/share/applications/io.github.darkside281.HorizonControllerManager.desktop
+      - install -Dm644 assets/logo.svg /app/share/icons/hicolor/scalable/apps/io.github.darkside281.HorizonControllerManager.svg
+    sources:
+      - type: dir
+        path: ..
