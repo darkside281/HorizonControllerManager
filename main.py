@@ -1,5 +1,6 @@
 """Entry point for Horizon Controller Manager."""
 
+import os
 import signal
 import sys
 import time
@@ -11,10 +12,13 @@ from PyQt6.QtWidgets import QApplication
 from dualsense_studio.main_window import MainWindow
 
 IPC_SERVER_NAME = "horizon-controller-manager-ipc"
+PID_FILE = Path.home() / ".config" / "dualsense-studio" / "app.pid"
 
 
 def _close_previous_instance() -> None:
-    """If another instance is running, ask it to quit and wait briefly for its socket to clear."""
+    """Close any previously running instance via IPC socket and PID lockfile."""
+    my_pid = os.getpid()
+
     sock = QLocalSocket()
     sock.connectToServer(IPC_SERVER_NAME)
     if sock.waitForConnected(250):
@@ -22,6 +26,26 @@ def _close_previous_instance() -> None:
         sock.waitForBytesWritten(300)
         sock.disconnectFromServer()
         time.sleep(0.35)
+
+    if PID_FILE.exists():
+        try:
+            old_pid = int(PID_FILE.read_text().strip())
+            if old_pid != my_pid and old_pid > 1:
+                os.kill(old_pid, signal.SIGTERM)
+                for _ in range(10):
+                    time.sleep(0.05)
+                    try:
+                        os.kill(old_pid, 0)
+                    except OSError:
+                        break
+        except Exception:
+            pass
+
+    try:
+        PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PID_FILE.write_text(str(my_pid))
+    except Exception:
+        pass
 
 
 def main() -> int:
