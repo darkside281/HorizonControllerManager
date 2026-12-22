@@ -47,6 +47,7 @@ from .backend import (
     EvdevReaderWorker,
     InputState,
     MotionState,
+    UpdateCheckWorker,
     check_led_permissions,
     check_system_dependencies,
     install_udev_rules_gui,
@@ -326,6 +327,7 @@ class MainWindow(QMainWindow):
         self._last_mic_battery_state: Optional[str] = None
         self._aurora_phase = 0.0
         self._dsu = DsuServer()
+        self._update_worker: Optional[UpdateCheckWorker] = None
         self._tray: Optional[QSystemTrayIcon] = None
         self._tray_battery_act: Optional[QAction] = None
         self._tray_profiles_menu: Optional[QMenu] = None
@@ -340,6 +342,8 @@ class MainWindow(QMainWindow):
         self._sync_dsu_server()
         self.refresh_devices(apply_saved_color=True)
         QTimer.singleShot(250, self._check_led_permissions_startup)
+        if bool(self._settings.get("check_updates_on_startup", True)):
+            QTimer.singleShot(1500, lambda: self._check_for_updates(silent=True))
 
     def _load_settings(self) -> Dict[str, object]:
         defaults: Dict[str, object] = {
@@ -361,6 +365,8 @@ class MainWindow(QMainWindow):
             "dsu_enabled": True,
             "dsu_host": "127.0.0.1",
             "dsu_port": 26760,
+            "check_updates_on_startup": True,
+            "per_controller": {},
             "profiles": dict(DEFAULT_PROFILES),
         }
         try:
@@ -936,6 +942,11 @@ class MainWindow(QMainWindow):
         self.start_minimized_cb.toggled.connect(self._on_autostart_changed)
         startup_layout.addWidget(self.start_minimized_cb)
 
+        self.auto_update_cb = QCheckBox("Check for GitHub updates on startup")
+        self.auto_update_cb.setChecked(bool(self._settings.get("check_updates_on_startup", True)))
+        self.auto_update_cb.toggled.connect(self._on_auto_update_pref_changed)
+        startup_layout.addWidget(self.auto_update_cb)
+
         layout.addWidget(startup_group)
 
         tray_group = QGroupBox("System Tray")
@@ -1050,8 +1061,57 @@ class MainWindow(QMainWindow):
         tech_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
         layout.addWidget(tech_lbl)
 
+        upd_row = QHBoxLayout()
+        upd_row.addStretch()
+        self.check_updates_btn = QPushButton("Check for Updates")
+        self.check_updates_btn.setObjectName("primaryBtn")
+        self.check_updates_btn.clicked.connect(lambda: self._check_for_updates(silent=False))
+        upd_row.addWidget(self.check_updates_btn)
+        upd_row.addStretch()
+        layout.addLayout(upd_row)
+
+        self.update_status_lbl = QLabel("")
+        self.update_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.update_status_lbl.setOpenExternalLinks(True)
+        self.update_status_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        layout.addWidget(self.update_status_lbl)
+
         layout.addStretch()
         return tab
+
+    def _on_auto_update_pref_changed(self) -> None:
+        self._settings["check_updates_on_startup"] = self.auto_update_cb.isChecked()
+        self._save_settings()
+
+    def _check_for_updates(self, silent: bool = False) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if not silent:
+            self.check_updates_btn.setEnabled(False)
+            self.update_status_lbl.setText("Checking GitHub releases...")
+        self._update_worker = UpdateCheckWorker(__version__, self)
+        self._update_worker.finished_check.connect(lambda has_upd, tag, detail: self._on_update_checked(has_upd, tag, detail, silent))
+        self._update_worker.start()
+
+    def _on_update_checked(self, has_update: bool, tag: str, detail: str, silent: bool) -> None:
+        self.check_updates_btn.setEnabled(True)
+        if has_update:
+            self.update_status_lbl.setText(
+                f"Update available: <b>{tag}</b> — <a style='color:#38bdf8;' href='{detail}'>Open Release</a>"
+            )
+            self.statusBar().showMessage(f"Update available: {tag}")
+            if silent and self._tray:
+                self._tray.showMessage(
+                    "Horizon Controller Manager Update",
+                    f"Version {tag} is available on GitHub.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+        elif not silent:
+            if detail.startswith("http"):
+                self.update_status_lbl.setText(f"You are up to date (v{__version__}, latest: {tag}).")
+            else:
+                self.update_status_lbl.setText(f"Update check failed: {detail}")
 
     def _refresh_system_deps(self) -> None:
         serial = self._active_device.serial if self._active_device else None
@@ -1250,6 +1310,49 @@ class MainWindow(QMainWindow):
         if 0 <= idx < len(self._devices):
             self._select_device(self._devices[idx], apply_saved_color=True)
 
+    def _load_controller_appearance(self, serial: str) -> None:
+        per_ctrl = self._settings.get("per_controller")
+        if not isinstance(per_ctrl, dict):
+            return
+        cfg = per_ctrl.get(serial)
+        if not isinstance(cfg, dict):
+            return
+        rgb = cfg.get("rgb")
+        if isinstance(rgb, list) and len(rgb) == 3:
+            self._current_rgb = [int(rgb[0]), int(rgb[1]), int(rgb[2])]
+            self._update_swatch()
+            self.controller_widget.set_lightbar_color(*self._current_rgb)
+        if "brightness" in cfg:
+            b = int(cfg["brightness"])  # type: ignore[arg-type]
+            self.brightness_slider.blockSignals(True)
+            self.brightness_slider.setValue(b)
+            self.brightness_slider.blockSignals(False)
+            self.brightness_val_lbl.setText(str(b))
+        if "player_leds" in cfg:
+            p = max(0, min(7, int(cfg["player_leds"])))  # type: ignore[arg-type]
+            self.player_leds_combo.blockSignals(True)
+            self.player_leds_combo.setCurrentIndex(p)
+            self.player_leds_combo.blockSignals(False)
+        if "mic_led" in cfg:
+            m = str(cfg["mic_led"])
+            self.mic_led_combo.blockSignals(True)
+            self.mic_led_combo.setCurrentText(m)
+            self.mic_led_combo.blockSignals(False)
+
+    def _save_controller_appearance(self) -> None:
+        if self._active_device is None:
+            return
+        per_ctrl = self._settings.setdefault("per_controller", {})
+        if not isinstance(per_ctrl, dict):
+            per_ctrl = {}
+            self._settings["per_controller"] = per_ctrl
+        per_ctrl[self._active_device.serial] = {
+            "rgb": list(self._current_rgb),
+            "brightness": self.brightness_slider.value(),
+            "player_leds": int(self.player_leds_combo.currentData()),
+            "mic_led": self.mic_led_combo.currentText(),
+        }
+
     def _apply_saved_appearance(self, serial: str) -> None:
         if self._active_device is None or self._active_device.serial != serial:
             return
@@ -1264,6 +1367,9 @@ class MainWindow(QMainWindow):
         self._active_device = dev
         self._dsu.update_device(dev)
         self._reset_idle_timer()
+        self._load_controller_appearance(dev.serial)
+        self._save_controller_appearance()
+        self._save_settings()
 
         self.conn_badge.setText(dev.connection)
         self.conn_badge.setStyleSheet("padding: 4px 10px; border-radius: 6px; background: #1c3326; color: #56d364;")
@@ -1484,6 +1590,7 @@ class MainWindow(QMainWindow):
     def _on_brightness_changed(self, value: int) -> None:
         self.brightness_val_lbl.setText(str(value))
         self._settings["brightness"] = value
+        self._save_controller_appearance()
         self._save_settings()
         r, g, b = self._current_rgb
         if self._active_device:
@@ -1492,6 +1599,7 @@ class MainWindow(QMainWindow):
     def _apply_lightbar(self, r: int, g: int, b: int, disable: bool = False) -> None:
         self._current_rgb = [r, g, b]
         self._settings["rgb"] = self._current_rgb
+        self._save_controller_appearance()
         self._save_settings()
         self._update_swatch()
         self.controller_widget.set_lightbar_color(r, g, b)
@@ -1506,6 +1614,7 @@ class MainWindow(QMainWindow):
     def _on_player_leds_changed(self, _idx: int) -> None:
         num = int(self.player_leds_combo.currentData())
         self._settings["player_leds"] = num
+        self._save_controller_appearance()
         self._save_settings()
         if self._active_device:
             ok, msg = set_player_leds(self._active_device.serial, num)
@@ -1513,6 +1622,7 @@ class MainWindow(QMainWindow):
 
     def _on_mic_led_changed(self, state: str) -> None:
         self._settings["mic_led"] = state
+        self._save_controller_appearance()
         self._save_settings()
         if self._active_device:
             ok, msg = set_mic_led(self._active_device.serial, state)

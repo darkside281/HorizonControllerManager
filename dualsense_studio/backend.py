@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import select
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -333,6 +335,45 @@ def check_system_dependencies(serial: Optional[str] = None) -> Dict[str, object]
         "all_ok": len(missing_keys) == 0,
         "fix_command": "\n".join(fix_cmds),
     }
+
+
+def _parse_version(ver: str) -> Tuple[int, ...]:
+    nums = re.findall(r"\d+", ver)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def check_github_update(current_version: str) -> Tuple[bool, str, str]:
+    """Query GitHub latest release; returns (update_available, latest_tag, release_url_or_error)."""
+    url = "https://api.github.com/repos/darkside281/HorizonControllerManager/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "HorizonControllerManager"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name", "")).strip()
+        html_url = str(data.get("html_url", "https://github.com/darkside281/HorizonControllerManager/releases"))
+        if not tag:
+            return False, current_version, "No release tag found"
+        is_newer = _parse_version(tag) > _parse_version(current_version)
+        return is_newer, tag, html_url
+    except Exception as exc:
+        return False, current_version, str(exc)
+
+
+class UpdateCheckWorker(QThread):
+    """Background thread to check GitHub Releases without blocking the UI."""
+
+    finished_check = pyqtSignal(bool, str, str)
+
+    def __init__(self, current_version: str, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self.current_version = current_version
+
+    def run(self) -> None:
+        has_update, tag, detail = check_github_update(self.current_version)
+        self.finished_check.emit(has_update, tag, detail)
 
 
 def set_lightbar(serial: str, r: int, g: int, b: int, brightness: int = 255) -> Tuple[bool, str]:
