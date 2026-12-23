@@ -77,6 +77,18 @@ class DualSenseWidget(QWidget):
         p.scale(scale, scale)
         p.translate(-300.0, -200.0)
 
+        if self._kind == "none":
+            p.setPen(QColor(148, 163, 184))
+            p.setFont(QFont("Sans", 13, QFont.Weight.Bold))
+            p.drawText(QRectF(0, 165, 600, 32), Qt.AlignmentFlag.AlignCenter, "No Controller Connected")
+            p.setPen(QColor(100, 116, 139))
+            p.setFont(QFont("Sans", 10))
+            p.drawText(
+                QRectF(0, 198, 600, 26),
+                Qt.AlignmentFlag.AlignCenter,
+                "Connect a controller via Bluetooth or USB",
+            )
+            return
         if self._kind == "xbox":
             self._paint_xbox(p)
             return

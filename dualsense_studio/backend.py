@@ -360,6 +360,7 @@ def list_controllers() -> List[ControllerDevice]:
     for idx, d in enumerate(ordered, start=1):
         d.player_num = idx
 
+    devices.sort(key=lambda d: (d.player_num if d.player_num is not None else 999999))
     return devices
 
 

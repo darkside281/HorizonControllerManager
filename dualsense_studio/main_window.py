@@ -603,7 +603,7 @@ class ControllerCard(QFrame):
             self.update_status(device.battery_level, device.battery_status, device.connection, profile_name)
         else:
             self.ring.set_status(QColor("#475569"), False)
-            self.meta_lbl.setText("Waiting for DualSense controller...")
+            self.meta_lbl.setText("Waiting for controller...")
             self.batt_bar.setVisible(False)
             self.power_btn.setEnabled(False)
 
@@ -821,6 +821,11 @@ class MainWindow(QMainWindow):
         self.controller_widget.set_lightbar_color(*self._current_rgb)
         viz_layout.addWidget(self.controller_widget)
 
+        self.telem_panel = QWidget()
+        telem_box = QVBoxLayout(self.telem_panel)
+        telem_box.setContentsMargins(0, 0, 0, 0)
+        telem_box.setSpacing(6)
+
         telem_row = QHBoxLayout()
         self.telem_label = QLabel("LS: (128, 128)  |  RS: (128, 128)  |  L2: 0  |  R2: 0  |  Touch: --")
         self.telem_label.setStyleSheet("color: #9aa5bc; font-family: monospace; font-size: 12px;")
@@ -842,7 +847,7 @@ class MainWindow(QMainWindow):
         rumble_btn = QPushButton("Test Rumble")
         rumble_btn.clicked.connect(lambda: self._on_test_rumble())
         telem_row.addWidget(rumble_btn)
-        viz_layout.addLayout(telem_row)
+        telem_box.addLayout(telem_row)
 
         drift_row = QHBoxLayout()
         self.drift_label = QLabel("LS Drift: 0.0%  |  RS Drift: 0.0%")
@@ -861,7 +866,8 @@ class MainWindow(QMainWindow):
         clear_trace_btn = QPushButton("Clear")
         clear_trace_btn.clicked.connect(self.controller_widget.clear_circularity)
         drift_row.addWidget(clear_trace_btn)
-        viz_layout.addLayout(drift_row)
+        telem_box.addLayout(drift_row)
+        viz_layout.addWidget(self.telem_panel)
 
         left_panel.addWidget(viz_group)
         content.addLayout(left_panel, stretch=3)
@@ -1913,8 +1919,10 @@ class MainWindow(QMainWindow):
         else:
             self._active_device = None
             self._dsu.update_device(None)
-            self.fw_info_lbl.setText("Connect a PS5 DualSense controller via Bluetooth or USB and click Refresh.")
-            self.statusBar().showMessage("No DualSense controller detected")
+            self.controller_widget.set_controller_kind("none")
+            self._update_sidebar_for_kind("none")
+            self.fw_info_lbl.setText("Connect a controller via Bluetooth or USB and click Refresh.")
+            self.statusBar().showMessage("No controller detected")
         self._rebuild_controller_cards()
 
     def _on_device_selected(self, idx: int) -> None:
@@ -1976,7 +1984,17 @@ class MainWindow(QMainWindow):
 
     def _update_sidebar_for_kind(self, kind: str) -> None:
         hidden_tabs: set[str]
-        if kind in ("xbox", "8bitdo", "razer"):
+        if kind == "none":
+            hidden_tabs = {
+                "Colors & LEDs",
+                "Triggers",
+                "Deadzones",
+                "Audio & Mic",
+                "Motion",
+                "Profiles",
+                "Power & Auto-Off",
+            }
+        elif kind in ("xbox", "8bitdo", "razer"):
             hidden_tabs = {"Colors & LEDs", "Triggers", "Audio & Mic", "Motion", "Profiles"}
         elif kind == "ps3":
             hidden_tabs = {"Colors & LEDs", "Triggers", "Audio & Mic", "Profiles"}
@@ -1988,6 +2006,7 @@ class MainWindow(QMainWindow):
             hidden_tabs = set()
 
         has_lightbar = kind in ("dualsense", "ps4")
+        self.telem_panel.setVisible(kind != "none")
         self.leds_group.setVisible(kind == "dualsense")
         self.batt_group.setTitle("Battery Alerts && Lightbar Mode" if has_lightbar else "Battery Alerts")
         self.batt_color_cb.setVisible(has_lightbar)
@@ -2117,10 +2136,29 @@ class MainWindow(QMainWindow):
             self.gyro_val_lbls[axis].setText(f"{dps:+.1f} °/s")
 
     def _poll_battery(self) -> None:
+        current_devs = list_controllers()
+        current_serials = {d.serial for d in current_devs}
+        known_serials = {d.serial for d in self._devices}
+
         if self._active_device is None:
-            if list_controllers():
+            if current_devs:
                 self.refresh_devices(apply_saved_color=True)
             return
+
+        if current_serials != known_serials:
+            active_serial = self._active_device.serial
+            if active_serial not in current_serials:
+                self.refresh_devices(apply_saved_color=True)
+                return
+            self._devices = current_devs
+            for d in self._devices:
+                if d.serial == active_serial:
+                    self._active_device = d
+                    break
+            self._rebuild_controller_cards()
+            self.statusBar().showMessage(f"{len(self._devices)} controllers connected")
+            return
+
         level, status = read_battery(self._active_device.serial, self._active_device.kind)
         self._update_battery_ui(level, status)
 
