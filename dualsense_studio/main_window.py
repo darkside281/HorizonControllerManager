@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +34,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -272,15 +274,168 @@ DEFAULT_PROFILES: Dict[str, Dict[str, object]] = {
 }
 
 
-class _ControllerRingWidget(QWidget):
-    """Circular status ring with controller icon and online dot."""
+DEFAULT_DEADZONES: Dict[str, Dict[str, object]] = {
+    "L3": {"mode": "Advanced Deadzone", "deadzone": 10, "saturation": 100},
+    "R3": {"mode": "Advanced Deadzone", "deadzone": 10, "saturation": 100},
+    "L2": {"mode": "Simple Deadzone", "deadzone": 5, "saturation": 100},
+    "R2": {"mode": "Simple Deadzone", "deadzone": 5, "saturation": 100},
+}
+
+
+def _adjust_stick(raw_x: int, raw_y: int, cfg: Dict[str, object]) -> Tuple[int, int, float, float, float, float]:
+    """Return (adj_x_byte, adj_y_byte, raw_nx, raw_ny, adj_nx, adj_ny)."""
+    rnx = max(-1.0, min(1.0, (raw_x - 127.5) / 127.5))
+    rny = max(-1.0, min(1.0, (raw_y - 127.5) / 127.5))
+    mode = str(cfg.get("mode", "Advanced Deadzone"))
+    if mode == "Passthrough":
+        return raw_x, raw_y, rnx, rny, rnx, rny
+
+    dz = max(0.0, min(0.50, float(cfg.get("deadzone", 10)) / 100.0))  # type: ignore[arg-type]
+    sat = max(dz + 0.05, min(1.0, float(cfg.get("saturation", 100)) / 100.0))  # type: ignore[arg-type]
+    mag = math.hypot(rnx, rny)
+    if mag <= dz or mag == 0.0:
+        return 128, 128, rnx, rny, 0.0, 0.0
+
+    if mode == "Simple Deadzone":
+        anx, any_ = rnx, rny
+    else:
+        scaled = min(1.0, (mag - dz) / (sat - dz))
+        anx = (rnx / mag) * scaled
+        any_ = (rny / mag) * scaled
+
+    ax = max(0, min(255, int(round(anx * 127.5 + 127.5))))
+    ay = max(0, min(255, int(round(any_ * 127.5 + 127.5))))
+    return ax, ay, rnx, rny, anx, any_
+
+
+def _adjust_trigger(raw_val: int, cfg: Dict[str, object]) -> Tuple[int, float, float]:
+    """Return (adj_byte, raw_ratio, adj_ratio)."""
+    rr = max(0.0, min(1.0, raw_val / 255.0))
+    mode = str(cfg.get("mode", "Simple Deadzone"))
+    if mode == "Passthrough":
+        return raw_val, rr, rr
+
+    dz = max(0.0, min(0.50, float(cfg.get("deadzone", 5)) / 100.0))  # type: ignore[arg-type]
+    sat = max(dz + 0.05, min(1.0, float(cfg.get("saturation", 100)) / 100.0))  # type: ignore[arg-type]
+    if rr <= dz:
+        return 0, rr, 0.0
+    if mode == "Simple Deadzone":
+        ar = rr
+    else:
+        ar = min(1.0, (rr - dz) / (sat - dz))
+    return max(0, min(255, int(round(ar * 255.0)))), rr, ar
+
+
+class DeadzonePreviewWidget(QWidget):
+    """Live preview widget for Joystick and Trigger deadzone & saturation."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(52, 52)
+        self.setMinimumSize(320, 125)
+        self._target = "L3"
+        self._dz = 0.10
+        self._sat = 1.0
+        self._mode = "Advanced Deadzone"
+        self._raw = (0.0, 0.0)
+        self._adj = (0.0, 0.0)
+
+    def set_preview(
+        self, target: str, mode: str, deadzone_pct: int, sat_pct: int, raw: Tuple[float, float], adj: Tuple[float, float]
+    ) -> None:
+        self._target = target
+        self._mode = mode
+        self._dz = deadzone_pct / 100.0
+        self._sat = sat_pct / 100.0
+        self._raw = raw
+        self._adj = adj
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        if self._target in ("L3", "R3"):
+            cx, cy = 95.0, self.height() / 2.0
+            r = 50.0
+            # Full stick boundary
+            p.setPen(QPen(QColor("#64748b"), 1.5))
+            p.setBrush(QColor("#1e293b"))
+            p.drawEllipse(QPointF(cx, cy), r, r)
+
+            # Saturation / Range circle (green)
+            sat_r = r * (1.0 if self._mode == "Passthrough" else self._sat)
+            p.setPen(QPen(QColor("#10b981"), 1.5))
+            p.setBrush(QColor(16, 185, 129, 45))
+            p.drawEllipse(QPointF(cx, cy), sat_r, sat_r)
+
+            # Deadzone circle (orange)
+            if self._mode != "Passthrough" and self._dz > 0:
+                dz_r = r * self._dz
+                p.setPen(QPen(QColor("#f97316"), 1.2))
+                p.setBrush(QColor(249, 115, 22, 65))
+                p.drawEllipse(QPointF(cx, cy), dz_r, dz_r)
+
+            # Raw input dot (white) and Adjusted input dot (blue)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#ffffff"))
+            p.drawEllipse(QPointF(cx + self._raw[0] * r, cy + self._raw[1] * r), 4.0, 4.0)
+            p.setBrush(QColor("#38bdf8"))
+            p.drawEllipse(QPointF(cx + self._adj[0] * r, cy + self._adj[1] * r), 4.0, 4.0)
+
+            # Legend
+            lx = 175
+            items = [
+                ("#ffffff", "Controller Input"),
+                ("#38bdf8", "Adjusted Input"),
+                ("#f97316", "Deadzone"),
+                ("#10b981", "Range"),
+            ]
+            for i, (col, text) in enumerate(items):
+                yy = 26 + i * 20
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(col))
+                p.drawEllipse(QPointF(lx, yy), 4.5, 4.5)
+                p.setPen(QColor("#e2e8f0"))
+                p.drawText(lx + 12, yy + 4, text)
+        else:
+            # L2 / R2 horizontal trigger preview
+            bx, by, bw, bh = 18.0, 44.0, self.width() - 36.0, 22.0
+            p.setPen(QPen(QColor("#334155"), 1.5))
+            p.setBrush(QColor("#1e293b"))
+            p.drawRoundedRect(int(bx), int(by), int(bw), int(bh), 6, 6)
+
+            if self._mode != "Passthrough":
+                sat_w = bw * self._sat
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(16, 185, 129, 55))
+                p.drawRoundedRect(int(bx), int(by), int(sat_w), int(bh), 6, 6)
+
+                dz_w = bw * self._dz
+                p.setBrush(QColor(249, 115, 22, 85))
+                p.drawRoundedRect(int(bx), int(by), int(dz_w), int(bh), 6, 6)
+
+            adj_w = bw * self._adj[0]
+            if adj_w > 1:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#38bdf8"))
+                p.drawRoundedRect(int(bx), int(by + 4), int(adj_w), int(bh - 8), 4, 4)
+
+            raw_x = bx + self._raw[0] * bw
+            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.drawLine(QPointF(raw_x, by - 3), QPointF(raw_x, by + bh + 3))
+
+            p.setPen(QColor("#cbd5e1"))
+            p.drawText(int(bx), int(by + bh + 22), f"Raw: {int(self._raw[0] * 100)}%   |   Adjusted: {int(self._adj[0] * 100)}%")
+
+
+class _ControllerRingWidget(QWidget):
+    """Compact circular status ring with outlined DualSense icon matching the main view."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(26, 26)
         self._ring_color = QColor("#22c55e")
         self._connected = True
-        self._icon = QIcon(str(TRAY_WHITE_PATH)) if TRAY_WHITE_PATH.exists() else QIcon()
 
     def set_status(self, ring_color: QColor, connected: bool) -> None:
         self._ring_color = ring_color
@@ -291,20 +446,43 @@ class _ControllerRingWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        r = 21.0
+        r = 10.5
 
-        p.setPen(QPen(self._ring_color, 3.0))
+        p.setPen(QPen(self._ring_color, 1.8))
         p.setBrush(QColor("#0b1220"))
         p.drawEllipse(QPointF(cx, cy), r, r)
 
-        if not self._icon.isNull():
-            pix = self._icon.pixmap(26, 26)
-            p.drawPixmap(int(cx - 13), int(cy - 13), pix)
+        # Draw mini outlined DualSense matching the main DualSenseWidget
+        p.save()
+        p.translate(cx - 7.0, cy - 5.0)
+        p.scale(14.0 / 520.0, 14.0 / 520.0)
+        p.translate(-40.0, -75.0)
 
-        if self._connected:
-            p.setPen(QPen(QColor("#0f172a"), 1.5))
-            p.setBrush(QColor("#22c55e"))
-            p.drawEllipse(QPointF(cx + 15, cy + 15), 4.5, 4.5)
+        body = QPainterPath()
+        body.moveTo(115, 82)
+        body.quadTo(300, 68, 485, 82)
+        body.cubicTo(545, 95, 565, 240, 540, 328)
+        body.cubicTo(525, 365, 470, 362, 448, 315)
+        body.lineTo(410, 252)
+        body.quadTo(300, 265, 190, 252)
+        body.lineTo(152, 315)
+        body.cubicTo(130, 362, 75, 365, 60, 328)
+        body.cubicTo(35, 240, 55, 95, 115, 82)
+        body.closeSubpath()
+
+        p.setPen(QPen(QColor("#e2e8f0"), 22.0))
+        p.setBrush(QColor("#1e293b"))
+        p.drawPath(body)
+
+        # Touchpad & sticks
+        p.setPen(QPen(QColor("#38bdf8"), 16.0))
+        p.setBrush(QColor("#0f172a"))
+        p.drawRoundedRect(QRectF(212, 90, 176, 82), 14, 14)
+
+        p.setPen(QPen(QColor("#cbd5e1"), 16.0))
+        p.drawEllipse(QPointF(218, 212), 26, 26)
+        p.drawEllipse(QPointF(382, 212), 26, 26)
+        p.restore()
 
 
 class ControllerCard(QFrame):
@@ -317,23 +495,24 @@ class ControllerCard(QFrame):
         super().__init__(parent)
         self._serial = device.serial if device else ""
         self.setCursor(Qt.CursorShape.PointingHandCursor if device else Qt.CursorShape.ArrowCursor)
-        self.setMinimumWidth(330)
-        self.setMaximumHeight(74)
+        self.setMinimumWidth(250)
+        self.setMaximumWidth(295)
+        self.setFixedHeight(48)
 
         border_col = "#38bdf8" if selected else "#24324d"
         bg_col = "#131d33" if selected else "#0f172a"
         self.setStyleSheet(
-            f"ControllerCard {{ background-color: {bg_col}; border: 1px solid {border_col}; border-radius: 12px; }}"
+            f"ControllerCard {{ background-color: {bg_col}; border: 1px solid {border_col}; border-radius: 9px; }}"
         )
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(6, 8, 10, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(6, 5, 8, 5)
+        row.setSpacing(7)
 
         accent = QFrame()
-        accent.setFixedSize(4, 42)
+        accent.setFixedSize(3, 24)
         accent.setStyleSheet(
-            f"background-color: {'#a855f7' if selected else 'transparent'}; border-radius: 2px;"
+            f"background-color: {'#a855f7' if selected else 'transparent'}; border-radius: 1px;"
         )
         row.addWidget(accent)
 
@@ -341,29 +520,45 @@ class ControllerCard(QFrame):
         row.addWidget(self.ring)
 
         info_col = QVBoxLayout()
-        info_col.setSpacing(1)
+        info_col.setSpacing(0)
         info_col.setContentsMargins(0, 0, 0, 0)
 
         self.title_lbl = QLabel(device.name if device else "No Controller Connected")
-        self.title_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
+        self.title_lbl.setStyleSheet("font-size: 11px; font-weight: bold; color: #f8fafc;")
         info_col.addWidget(self.title_lbl)
 
         self.profile_lbl = QLabel(profile_name if device else "Connect via Bluetooth or USB")
-        self.profile_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #c084fc;")
+        self.profile_lbl.setStyleSheet("font-size: 10px; font-weight: 600; color: #c084fc;")
         info_col.addWidget(self.profile_lbl)
 
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+
         self.meta_lbl = QLabel("")
-        self.meta_lbl.setStyleSheet("font-size: 11px; color: #94a3b8; font-family: monospace;")
-        info_col.addWidget(self.meta_lbl)
+        self.meta_lbl.setStyleSheet("font-size: 9px; color: #94a3b8; font-family: monospace;")
+        meta_row.addWidget(self.meta_lbl)
+
+        self.batt_bar = QProgressBar()
+        self.batt_bar.setRange(0, 100)
+        self.batt_bar.setValue(0)
+        self.batt_bar.setTextVisible(True)
+        self.batt_bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.batt_bar.setFormat("--%")
+        self.batt_bar.setFixedSize(56, 13)
+        meta_row.addWidget(self.batt_bar, alignment=Qt.AlignmentFlag.AlignVCenter)
+        meta_row.addStretch()
+
+        info_col.addLayout(meta_row)
 
         row.addLayout(info_col, stretch=1)
 
         self.power_btn = QPushButton("⏻")
-        self.power_btn.setFixedSize(34, 34)
+        self.power_btn.setFixedSize(24, 24)
         self.power_btn.setToolTip("Power Off Controller (Bluetooth)")
         self.power_btn.setStyleSheet(
-            "QPushButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 8px; "
-            "color: #f43f5e; font-size: 15px; padding: 0px; }"
+            "QPushButton { background-color: #1e293b; border: 1px solid #334155; border-radius: 6px; "
+            "color: #f43f5e; font-size: 11px; padding: 0px; }"
             "QPushButton:hover { background-color: #3b1725; border-color: #f43f5e; }"
             "QPushButton:disabled { color: #475569; border-color: #1e293b; }"
         )
@@ -375,6 +570,7 @@ class ControllerCard(QFrame):
         else:
             self.ring.set_status(QColor("#475569"), False)
             self.meta_lbl.setText("Waiting for DualSense controller...")
+            self.batt_bar.setVisible(False)
             self.power_btn.setEnabled(False)
 
     def update_status(self, level: Optional[int], status: str, connection: str, profile_name: str) -> None:
@@ -382,20 +578,31 @@ class ControllerCard(QFrame):
         if level is None:
             ring_col = QColor("#38bdf8")
             batt_txt = "--%"
+            self.batt_bar.setValue(0)
         elif level <= 20:
             ring_col = QColor("#ef4444")
             batt_txt = f"{level}%"
+            self.batt_bar.setValue(level)
         elif level <= 50:
             ring_col = QColor("#eab308")
             batt_txt = f"{level}%"
+            self.batt_bar.setValue(level)
         else:
             ring_col = QColor("#22c55e")
             batt_txt = f"{level}%"
+            self.batt_bar.setValue(level)
+
+        self.batt_bar.setVisible(level is not None)
+        self.batt_bar.setFormat(f"{charge_icon}{batt_txt}" if (charge_icon := ("⚡ " if status in ("charging", "full") else "")) else batt_txt)
+        self.batt_bar.setStyleSheet(
+            f"QProgressBar {{ border: 1px solid #334155; border-radius: 4px; background: #0b1220; "
+            f"height: 13px; margin: 0px; padding: 0px; font-size: 9px; font-weight: bold; color: #f8fafc; text-align: center; }}"
+            f"QProgressBar::chunk {{ background-color: {ring_col.name()}; border-radius: 3px; }}"
+        )
 
         self.ring.set_status(ring_col, True)
         conn_icon = "ᛒ BT" if connection.lower() == "bluetooth" else "USB"
-        charge_icon = "⚡ " if status in ("charging", "full") else ""
-        self.meta_lbl.setText(f"{self._serial.upper()}  •  {conn_icon}  •  {charge_icon}{batt_txt}")
+        self.meta_lbl.setText(f"{self._serial.upper()}  •  {conn_icon}")
         self.power_btn.setEnabled(connection.lower() == "bluetooth")
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
@@ -454,6 +661,8 @@ class MainWindow(QMainWindow):
         self._active_device: Optional[ControllerDevice] = None
         self._active_profile_name = "Default Profile"
         self._cards: Dict[str, ControllerCard] = {}
+        self._dz_target = "L3"
+        self._last_raw_input = InputState()
         self._reader: Optional[EvdevReaderWorker] = None
         self._last_activity_ts: float = time.monotonic()
         self._auto_off_triggered = False
@@ -501,6 +710,7 @@ class MainWindow(QMainWindow):
             "dsu_port": 26760,
             "check_updates_on_startup": True,
             "per_controller": {},
+            "deadzones": deepcopy(DEFAULT_DEADZONES),
             "profiles": dict(DEFAULT_PROFILES),
         }
         try:
@@ -624,6 +834,7 @@ class MainWindow(QMainWindow):
         pages = [
             ("Colors & LEDs", self._build_colors_tab()),
             ("Triggers", self._build_triggers_tab()),
+            ("Deadzones", self._build_deadzones_tab()),
             ("Audio & Mic", self._build_audio_tab()),
             ("Motion", self._build_motion_tab()),
             ("Profiles", self._build_profiles_tab()),
@@ -793,6 +1004,126 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
         return tab
+
+    def _build_deadzones_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        sub_row = QHBoxLayout()
+        self.dz_target_btns: Dict[str, QPushButton] = {}
+        for key, label in (("L3", "Left Stick"), ("R3", "Right Stick"), ("L2", "L2"), ("R2", "R2")):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setObjectName("presetBtn")
+            btn.clicked.connect(lambda _c=False, k=key: self._select_dz_target(k))
+            self.dz_target_btns[key] = btn
+            sub_row.addWidget(btn)
+        layout.addLayout(sub_row)
+
+        mode_group = QGroupBox("Adjustment Mode")
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.addWidget(QLabel("Mode:"))
+        self.dz_mode_combo = QComboBox()
+        self.dz_mode_combo.addItems(["Passthrough", "Simple Deadzone", "Advanced Deadzone"])
+        self.dz_mode_combo.currentTextChanged.connect(self._on_dz_changed)
+        mode_layout.addWidget(self.dz_mode_combo, stretch=1)
+        layout.addWidget(mode_group)
+
+        prev_group = QGroupBox("Adjustment Preview")
+        prev_layout = QVBoxLayout(prev_group)
+        self.deadzone_preview = DeadzonePreviewWidget()
+        prev_layout.addWidget(self.deadzone_preview)
+        layout.addWidget(prev_group)
+
+        tune_group = QGroupBox("Deadzone && Saturation")
+        tune_form = QFormLayout(tune_group)
+
+        dz_row = QHBoxLayout()
+        self.dz_slider = QSlider(Qt.Orientation.Horizontal)
+        self.dz_slider.setRange(0, 50)
+        self.dz_slider.valueChanged.connect(self._on_dz_changed)
+        self.dz_val_lbl = QLabel("10%")
+        self.dz_val_lbl.setFixedWidth(42)
+        dz_row.addWidget(self.dz_slider)
+        dz_row.addWidget(self.dz_val_lbl)
+        tune_form.addRow("Deadzone:", dz_row)
+
+        sat_row = QHBoxLayout()
+        self.sat_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sat_slider.setRange(50, 100)
+        self.sat_slider.valueChanged.connect(self._on_dz_changed)
+        self.sat_val_lbl = QLabel("1.00")
+        self.sat_val_lbl.setFixedWidth(42)
+        sat_row.addWidget(self.sat_slider)
+        sat_row.addWidget(self.sat_val_lbl)
+        tune_form.addRow("Saturation:", sat_row)
+
+        layout.addWidget(tune_group)
+        layout.addStretch()
+
+        self._select_dz_target("L3")
+        return tab
+
+    def _get_dz_config(self, target: str) -> Dict[str, object]:
+        dz_map = self._settings.setdefault("deadzones", deepcopy(DEFAULT_DEADZONES))
+        if not isinstance(dz_map, dict):
+            dz_map = deepcopy(DEFAULT_DEADZONES)
+            self._settings["deadzones"] = dz_map
+        cfg = dz_map.get(target)
+        if not isinstance(cfg, dict):
+            cfg = dict(DEFAULT_DEADZONES[target])
+            dz_map[target] = cfg
+        return cfg
+
+    def _select_dz_target(self, target: str) -> None:
+        self._dz_target = target
+        for k, btn in self.dz_target_btns.items():
+            btn.setChecked(k == target)
+        cfg = self._get_dz_config(target)
+        self.dz_mode_combo.blockSignals(True)
+        self.dz_mode_combo.setCurrentText(str(cfg.get("mode", "Advanced Deadzone")))
+        self.dz_mode_combo.blockSignals(False)
+        self.dz_slider.blockSignals(True)
+        self.dz_slider.setValue(int(cfg.get("deadzone", 10)))  # type: ignore[arg-type]
+        self.dz_slider.blockSignals(False)
+        self.sat_slider.blockSignals(True)
+        self.sat_slider.setValue(int(cfg.get("saturation", 100)))  # type: ignore[arg-type]
+        self.sat_slider.blockSignals(False)
+        self._update_dz_labels_and_preview()
+
+    def _on_dz_changed(self) -> None:
+        cfg = self._get_dz_config(self._dz_target)
+        cfg["mode"] = self.dz_mode_combo.currentText()
+        cfg["deadzone"] = self.dz_slider.value()
+        cfg["saturation"] = self.sat_slider.value()
+        self._save_settings()
+        self._update_dz_labels_and_preview()
+
+    def _update_dz_labels_and_preview(self) -> None:
+        dz = self.dz_slider.value()
+        sat = self.sat_slider.value()
+        mode = self.dz_mode_combo.currentText()
+        self.dz_val_lbl.setText(f"{dz}%")
+        self.sat_val_lbl.setText(f"{sat / 100.0:.2f}")
+        is_pass = mode == "Passthrough"
+        self.dz_slider.setEnabled(not is_pass)
+        self.sat_slider.setEnabled(mode == "Advanced Deadzone")
+
+        s = self._last_raw_input
+        cfg = self._get_dz_config(self._dz_target)
+        if self._dz_target == "L3":
+            _, _, rnx, rny, anx, any_ = _adjust_stick(s.lx, s.ly, cfg)
+            self.deadzone_preview.set_preview("L3", mode, dz, sat, (rnx, rny), (anx, any_))
+        elif self._dz_target == "R3":
+            _, _, rnx, rny, anx, any_ = _adjust_stick(s.rx, s.ry, cfg)
+            self.deadzone_preview.set_preview("R3", mode, dz, sat, (rnx, rny), (anx, any_))
+        elif self._dz_target == "L2":
+            _, rr, ar = _adjust_trigger(s.l2, cfg)
+            self.deadzone_preview.set_preview("L2", mode, dz, sat, (rr, 0.0), (ar, 0.0))
+        else:
+            _, rr, ar = _adjust_trigger(s.r2, cfg)
+            self.deadzone_preview.set_preview("R2", mode, dz, sat, (rr, 0.0), (ar, 0.0))
 
     def _build_motion_tab(self) -> QWidget:
         tab = QWidget()
@@ -1533,7 +1864,16 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(500, lambda: self.refresh_devices(apply_saved_color=False))
 
     def _on_input_state(self, state: InputState) -> None:
-        self._dsu.update_input(state)
+        self._last_raw_input = state
+        # Apply deadzone & saturation adjustments for DSU output
+        adj_state = deepcopy(state)
+        adj_state.lx, adj_state.ly, *_ = _adjust_stick(state.lx, state.ly, self._get_dz_config("L3"))
+        adj_state.rx, adj_state.ry, *_ = _adjust_stick(state.rx, state.ry, self._get_dz_config("R3"))
+        adj_state.l2, *_ = _adjust_trigger(state.l2, self._get_dz_config("L2"))
+        adj_state.r2, *_ = _adjust_trigger(state.r2, self._get_dz_config("R2"))
+        self._dsu.update_input(adj_state)
+        self._update_dz_labels_and_preview()
+
         self.controller_widget.set_input_state(state)
         t0 = state.touches.get(0, (False, 0, 0))
         touch_str = f"({t0[1]}, {t0[2]})" if t0[0] else "--"
