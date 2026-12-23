@@ -23,14 +23,17 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 @dataclass
 class ControllerDevice:
     serial: str
-    connection: str  # "Bluetooth" or "USB"
+    connection: str  # "Bluetooth", "USB", or "Wireless Adapter"
     name: str = "DualSense Wireless Controller"
+    kind: str = "dualsense"  # "dualsense", "ps4", "ps3", "xbox", "8bitdo", "razer", or "switch_pro"
+    model: str = ""  # e.g. "xbox_series", "ps4_v2", "8bitdo_ultimate", "razer_wolverine"
     battery_level: Optional[int] = None
     battery_status: str = "unknown"
     firmware_info: str = ""
     gamepad_path: Optional[str] = None
     touchpad_path: Optional[str] = None
     motion_path: Optional[str] = None
+    player_num: Optional[int] = None
 
 
 @dataclass
@@ -60,6 +63,7 @@ class InputState:
     l3: bool = False
     r3: bool = False
     touchpad_click: bool = False
+    share: bool = False
 
     # D-Pad (-1, 0, 1)
     dpad_x: int = 0
@@ -100,38 +104,228 @@ def _run_dualsensectl(args: List[str], serial: Optional[str] = None, timeout: fl
         return 1, str(exc)
 
 
+_XBOX_PRODUCT_MODELS = {
+    # Xbox 360
+    (0x045E, 0x028E): ("xbox_360", "Xbox 360 Controller"),
+    (0x045E, 0x028F): ("xbox_360", "Xbox 360 Wireless Controller"),
+    (0x045E, 0x0291): ("xbox_360", "Xbox 360 Wireless Controller"),
+    (0x045E, 0x0719): ("xbox_360", "Xbox 360 Wireless Controller"),
+    # Xbox One / One S / One X
+    (0x045E, 0x02D1): ("xbox_one", "Xbox One Controller"),
+    (0x045E, 0x02DD): ("xbox_one", "Xbox One Controller"),
+    (0x045E, 0x02E0): ("xbox_one", "Xbox One S Controller"),
+    (0x045E, 0x02EA): ("xbox_one", "Xbox One S Controller"),
+    (0x045E, 0x02FD): ("xbox_one", "Xbox One S Controller"),
+    (0x045E, 0x02FF): ("xbox_one", "Xbox One Controller"),
+    # Xbox Elite / Series 2
+    (0x045E, 0x02E3): ("xbox_elite", "Xbox Elite Controller"),
+    (0x045E, 0x0B00): ("xbox_elite", "Xbox Elite Series 2"),
+    (0x045E, 0x0B05): ("xbox_elite", "Xbox Elite Series 2"),
+    (0x045E, 0x0B22): ("xbox_elite", "Xbox Elite Series 2"),
+    # Xbox Series X|S
+    (0x045E, 0x0B12): ("xbox_series", "Xbox Series X|S Controller"),
+    (0x045E, 0x0B13): ("xbox_series", "Xbox Series X|S Controller"),
+    (0x045E, 0x0B20): ("xbox_series", "Xbox Series X|S Controller"),
+}
+
+
+def _detect_xbox_model(dev: "evdev.InputDevice", keys: List[int]) -> Tuple[str, str]:
+    """Identify the specific Xbox controller model from USB/BT IDs, name, and capabilities."""
+    vendor = getattr(dev.info, "vendor", 0)
+    product = getattr(dev.info, "product", 0)
+    if (vendor, product) in _XBOX_PRODUCT_MODELS:
+        return _XBOX_PRODUCT_MODELS[(vendor, product)]
+
+    name_low = (dev.name or "").lower()
+    if "elite" in name_low:
+        return "xbox_elite", dev.name or "Xbox Elite Controller"
+    if "360" in name_low:
+        return "xbox_360", dev.name or "Xbox 360 Controller"
+    if "series" in name_low:
+        return "xbox_series", dev.name or "Xbox Series X|S Controller"
+    if "one" in name_low:
+        return "xbox_one", dev.name or "Xbox One Controller"
+    if ecodes.KEY_RECORD in keys:
+        return "xbox_series", "Xbox Series X|S Controller"
+    return "xbox_series", dev.name or "Xbox Wireless Controller"
+
+
 def list_controllers() -> List[ControllerDevice]:
-    """Discover connected DualSense controllers via dualsensectl and evdev."""
+    """Discover connected DualSense and Xbox controllers via dualsensectl and evdev."""
     rc, out = _run_dualsensectl(["-l"])
     devices: List[ControllerDevice] = []
+    seen_serials = set()
     if rc == 0 and out:
         for line in out.splitlines():
             line = line.strip()
-            # Example: "14:3a:9a:bb:5b:4f (Bluetooth)"
             m = re.match(r"^([0-9a-fA-F:]{17})\s+\(([^)]+)\)", line)
             if m:
                 serial = m.group(1).lower()
                 conn = m.group(2)
-                devices.append(ControllerDevice(serial=serial, connection=conn))
+                devices.append(ControllerDevice(serial=serial, connection=conn, kind="dualsense"))
+                seen_serials.add(serial)
 
-    # Match evdev paths by uniq serial
     evdev_map: Dict[str, Dict[str, str]] = {}
+    extra_devices: Dict[str, ControllerDevice] = {}
     try:
         for path in evdev.list_devices():
             try:
                 dev = evdev.InputDevice(path)
                 uniq = (dev.uniq or "").lower().strip()
-                if not uniq:
-                    continue
-                if "DualSense" in dev.name:
+                name_low = dev.name.lower()
+                vendor = getattr(dev.info, "vendor", 0)
+                product = getattr(dev.info, "product", 0)
+                bustype = getattr(dev.info, "bustype", 0)
+                conn = "Bluetooth" if bustype == 0x05 else "USB"
+
+                if "dualsense" in name_low and uniq:
                     entry = evdev_map.setdefault(uniq, {})
-                    if "Touchpad" in dev.name:
+                    if "touchpad" in name_low:
                         entry["touchpad"] = path
-                    elif "Motion" in dev.name:
+                    elif "motion" in name_low:
                         entry["motion"] = path
                     else:
                         entry["gamepad"] = path
                         entry["name"] = dev.name
+                elif (
+                    (vendor == 0x054C and product in (0x05C4, 0x09CC, 0x0BA0))
+                    or "dualshock 4" in name_low
+                    or (vendor == 0x054C and "wireless controller" in name_low and "dualsense" not in name_low)
+                ):
+                    serial = uniq or f"ps4-{Path(path).name}"
+                    cdev = extra_devices.get(serial)
+                    if cdev is None:
+                        if product == 0x09CC:
+                            ps4_name, ps4_model = "DualShock 4 (v2)", "ps4_v2"
+                        elif product == 0x05C4:
+                            ps4_name, ps4_model = "DualShock 4 (v1)", "ps4_v1"
+                        else:
+                            ps4_name, ps4_model = "DualShock 4 Wireless Controller", "ps4"
+                        cdev = ControllerDevice(
+                            serial=serial,
+                            connection=conn,
+                            name=ps4_name,
+                            kind="ps4",
+                            model=ps4_model,
+                        )
+                        extra_devices[serial] = cdev
+                    if "touchpad" in name_low:
+                        cdev.touchpad_path = path
+                    elif "motion" in name_low:
+                        cdev.motion_path = path
+                    else:
+                        caps = dev.capabilities()
+                        if ecodes.BTN_SOUTH in caps.get(ecodes.EV_KEY, []):
+                            cdev.gamepad_path = path
+                elif (
+                    (vendor == 0x054C and product in (0x0268, 0x042F))
+                    or any(k in name_low for k in ("playstation(r)3", "playstation 3", "sixaxis", "dualshock 3"))
+                ):
+                    serial = uniq or f"ps3-{Path(path).name}"
+                    cdev = extra_devices.get(serial)
+                    if cdev is None:
+                        cdev = ControllerDevice(
+                            serial=serial,
+                            connection=conn,
+                            name="DualShock 3 (PS3) Controller",
+                            kind="ps3",
+                            model="ps3",
+                        )
+                        extra_devices[serial] = cdev
+                    if "motion" in name_low:
+                        cdev.motion_path = path
+                    else:
+                        caps = dev.capabilities()
+                        if ecodes.BTN_SOUTH in caps.get(ecodes.EV_KEY, []):
+                            cdev.gamepad_path = path
+                        elif ecodes.EV_ABS in caps and ecodes.BTN_SOUTH not in caps.get(ecodes.EV_KEY, []):
+                            cdev.motion_path = path
+                elif (
+                    (vendor == 0x057E and product == 0x2009)
+                    or "pro controller" in name_low
+                    or ("nintendo" in name_low and "switch" in name_low)
+                ):
+                    serial = uniq or f"switch-{Path(path).name}"
+                    cdev = extra_devices.get(serial)
+                    if cdev is None:
+                        cdev = ControllerDevice(
+                            serial=serial,
+                            connection=conn,
+                            name="Nintendo Switch Pro Controller",
+                            kind="switch_pro",
+                            model="switch_pro",
+                        )
+                        extra_devices[serial] = cdev
+                    if "imu" in name_low or "motion" in name_low:
+                        cdev.motion_path = path
+                    else:
+                        caps = dev.capabilities()
+                        if ecodes.BTN_SOUTH in caps.get(ecodes.EV_KEY, []):
+                            cdev.gamepad_path = path
+                        elif ecodes.EV_ABS in caps and ecodes.BTN_SOUTH not in caps.get(ecodes.EV_KEY, []):
+                            cdev.motion_path = path
+                elif vendor == 0x2DC8 or any(k in name_low for k in ("8bitdo", "8bit")):
+                    caps = dev.capabilities()
+                    if ecodes.BTN_SOUTH not in caps.get(ecodes.EV_KEY, []):
+                        continue
+                    serial = uniq or f"8bitdo-{Path(path).name}"
+                    if serial in seen_serials or serial in extra_devices:
+                        continue
+                    if any(k in name_low for k in ("sn30", "sf30", "pro+", "pro 2", "pro 3")):
+                        b_model, b_name = "8bitdo_sn30", dev.name or "8BitDo SN30 / Pro"
+                    else:
+                        b_model, b_name = "8bitdo_ultimate", dev.name or "8BitDo Ultimate Controller"
+                    extra_devices[serial] = ControllerDevice(
+                        serial=serial,
+                        connection=conn,
+                        name=b_name,
+                        kind="8bitdo",
+                        model=b_model,
+                        gamepad_path=path,
+                    )
+                elif vendor == 0x1532 or "razer" in name_low:
+                    caps = dev.capabilities()
+                    if ecodes.BTN_SOUTH not in caps.get(ecodes.EV_KEY, []):
+                        continue
+                    serial = uniq or f"razer-{Path(path).name}"
+                    if serial in seen_serials or serial in extra_devices:
+                        continue
+                    if "raiju" in name_low:
+                        r_model, r_name = "razer_raiju", dev.name or "Razer Raiju Controller"
+                    else:
+                        r_model, r_name = "razer_wolverine", dev.name or "Razer Wolverine Controller"
+                    extra_devices[serial] = ControllerDevice(
+                        serial=serial,
+                        connection=conn,
+                        name=r_name,
+                        kind="razer",
+                        model=r_model,
+                        gamepad_path=path,
+                    )
+                elif any(k in name_low for k in ("xbox", "x-box", "microsoft")):
+                    caps = dev.capabilities()
+                    keys = caps.get(ecodes.EV_KEY, [])
+                    if ecodes.BTN_SOUTH not in keys:
+                        continue
+                    serial = uniq or f"xbox-{Path(path).name}"
+                    if serial in seen_serials or serial in extra_devices:
+                        continue
+                    phys_low = (dev.phys or "").lower()
+                    if bustype == 0x05:
+                        conn = "Bluetooth"
+                    elif "xone" in phys_low or "gip" in phys_low:
+                        conn = "Wireless Adapter"
+                    else:
+                        conn = "USB"
+                    model_id, display_name = _detect_xbox_model(dev, keys)
+                    extra_devices[serial] = ControllerDevice(
+                        serial=serial,
+                        connection=conn,
+                        name=display_name,
+                        kind="xbox",
+                        model=model_id,
+                        gamepad_path=path,
+                    )
             except Exception:
                 continue
     except Exception:
@@ -144,32 +338,132 @@ def list_controllers() -> List[ControllerDevice]:
         dev.motion_path = paths.get("motion")
         if "name" in paths:
             dev.name = paths["name"]
-        level, status = read_battery(dev.serial)
+        level, status = read_battery(dev.serial, dev.kind)
         dev.battery_level = level
         dev.battery_status = status
+
+    for dev in extra_devices.values():
+        if dev.serial in seen_serials:
+            continue
+        if not (dev.gamepad_path or dev.touchpad_path or dev.motion_path):
+            continue
+        level, status = read_battery(dev.serial, dev.kind)
+        dev.battery_level = level
+        dev.battery_status = status
+        devices.append(dev)
+
+    # Assign Player 1, 2, ... based on kernel joystick (jsN) / eventN order
+    ordered = sorted(
+        [d for d in devices if d.gamepad_path],
+        key=lambda d: _gamepad_order_key(d.gamepad_path),
+    )
+    for idx, d in enumerate(ordered, start=1):
+        d.player_num = idx
 
     return devices
 
 
-def read_battery(serial: str) -> Tuple[Optional[int], str]:
-    """Read battery level and charging status from sysfs first, then dualsensectl."""
-    sysfs_dir = Path(f"/sys/class/power_supply/ps-controller-battery-{serial.lower()}")
-    if sysfs_dir.exists():
+def _gamepad_order_key(gamepad_path: Optional[str]) -> Tuple[int, int]:
+    """Return (js_num, event_num) for a gamepad evdev path so P1/P2 matches kernel order."""
+    if not gamepad_path:
+        return (999999, 999999)
+    ev_name = Path(gamepad_path).name
+    ev_m = re.search(r"(\d+)$", ev_name)
+    ev_num = int(ev_m.group(1)) if ev_m else 999999
+    js_num = 999999
+    try:
+        dev_dir = Path("/sys/class/input") / ev_name / "device"
+        for entry in dev_dir.glob("js*"):
+            m = re.match(r"js(\d+)$", entry.name)
+            if m:
+                js_num = min(js_num, int(m.group(1)))
+    except Exception:
+        pass
+    return (js_num, ev_num)
+
+
+def read_battery(serial: str, kind: str = "dualsense") -> Tuple[Optional[int], str]:
+    """Read battery level and charging status from sysfs, dualsensectl, upower, or bluetoothctl."""
+    ps_root = Path("/sys/class/power_supply")
+    if ps_root.exists():
+        serial_low = serial.lower()
+        for entry in ps_root.iterdir():
+            if serial_low and serial_low in entry.name.lower():
+                try:
+                    cap_text = (entry / "capacity").read_text().strip()
+                    status_text = (entry / "status").read_text().strip().lower()
+                    return int(cap_text), status_text
+                except Exception:
+                    pass
+
+    if kind == "dualsense":
+        rc, out = _run_dualsensectl(["battery"], serial=serial)
+        if rc == 0 and out:
+            parts = out.split()
+            if parts and parts[0].isdigit():
+                level = int(parts[0])
+                status = parts[1].lower() if len(parts) > 1 else "unknown"
+                return level, status
+        return None, "unknown"
+
+    # Xbox fallback: upower -d, then bluetoothctl info
+    try:
+        proc = subprocess.run(["upower", "-d"], capture_output=True, text=True, timeout=3.0, check=False)
+        if proc.returncode == 0 and proc.stdout:
+            blocks = proc.stdout.split("\nDevice:")
+            for blk in blocks:
+                if serial.lower() in blk.lower():
+                    m = re.search(r"percentage:\s*(\d+)%", blk)
+                    if m:
+                        st_m = re.search(r"state:\s*([a-zA-Z-]+)", blk)
+                        st = st_m.group(1).lower() if st_m else "discharging"
+                        if st == "fully-charged":
+                            st = "full"
+                        return int(m.group(1)), st
+    except Exception:
+        pass
+
+    if re.match(r"^[0-9a-fA-F:]{17}$", serial):
         try:
-            cap_text = (sysfs_dir / "capacity").read_text().strip()
-            status_text = (sysfs_dir / "status").read_text().strip().lower()
-            return int(cap_text), status_text
+            proc = subprocess.run(
+                ["bluetoothctl", "info", serial.upper()],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                m = re.search(r"Battery Percentage:\s*0x[0-9a-fA-F]+\s*\((\d+)\)", proc.stdout)
+                if m:
+                    return int(m.group(1)), "discharging"
         except Exception:
             pass
 
-    rc, out = _run_dualsensectl(["battery"], serial=serial)
-    if rc == 0 and out:
-        parts = out.split()
-        if parts and parts[0].isdigit():
-            level = int(parts[0])
-            status = parts[1].lower() if len(parts) > 1 else "unknown"
-            return level, status
     return None, "unknown"
+
+
+def read_xbox_info(dev: ControllerDevice) -> str:
+    ff_support = "No (use USB for Xbox rumble)" if dev.kind == "xbox" else "No"
+    if dev.gamepad_path and os.path.exists(dev.gamepad_path):
+        try:
+            d = evdev.InputDevice(dev.gamepad_path)
+            if ecodes.EV_FF in d.capabilities():
+                ff_support = "Yes (EV_FF)"
+            d.close()
+        except Exception:
+            pass
+    lines = [
+        f"Controller: {dev.name}",
+        f"Serial / MAC: {dev.serial.upper()}",
+        f"Connection: {dev.connection}",
+        f"Input Device: {dev.gamepad_path or 'Unknown'}",
+    ]
+    if dev.touchpad_path:
+        lines.append(f"Touchpad Device: {dev.touchpad_path}")
+    if dev.motion_path:
+        lines.append(f"Motion Device: {dev.motion_path}")
+    lines.append(f"Rumble Support: {ff_support}")
+    return "\n".join(lines)
 
 
 def read_info(serial: str) -> str:
@@ -380,7 +674,31 @@ class UpdateCheckWorker(QThread):
         self.finished_check.emit(has_update, tag, detail)
 
 
-def set_lightbar(serial: str, r: int, g: int, b: int, brightness: int = 255) -> Tuple[bool, str]:
+def _find_hid_sony_rgb_leds(serial: str) -> Optional[Dict[str, Path]]:
+    """Find hid-sony separate red/green/blue sysfs LEDs for a PS4 controller."""
+    leds_root = Path("/sys/class/leds")
+    if not leds_root.exists():
+        return None
+    target = serial.lower().strip()
+    found: Dict[str, Path] = {}
+    for entry in leds_root.iterdir():
+        for ch in ("red", "green", "blue"):
+            if entry.name.endswith(f":{ch}"):
+                uevent = entry / "device" / "uevent"
+                try:
+                    text = uevent.read_text()
+                    for line in text.splitlines():
+                        if line.startswith("HID_UNIQ=") and line.split("=", 1)[1].strip().lower() == target:
+                            found[ch] = entry / "brightness"
+                            break
+                except Exception:
+                    pass
+    if len(found) == 3:
+        return found
+    return None
+
+
+def set_lightbar(serial: str, r: int, g: int, b: int, brightness: int = 255, kind: str = "dualsense") -> Tuple[bool, str]:
     r = max(0, min(255, int(r)))
     g = max(0, min(255, int(g)))
     b = max(0, min(255, int(b)))
@@ -398,6 +716,24 @@ def set_lightbar(serial: str, r: int, g: int, b: int, brightness: int = 255) -> 
                 return True, "Updated via sysfs"
             except Exception as exc:
                 return False, str(exc)
+
+    # Fallback for DualShock 4 on hid-sony (separate red/green/blue LEDs)
+    sony_rgb = _find_hid_sony_rgb_leds(serial)
+    if sony_rgb is not None:
+        try:
+            scale = brightness / 255.0
+            for ch, val in (("red", int(r * scale)), ("green", int(g * scale)), ("blue", int(b * scale))):
+                p = sony_rgb[ch]
+                if os.access(p, os.W_OK):
+                    p.write_text(f"{val}\n")
+                else:
+                    return False, "LED sysfs not writable (install udev rules)"
+            return True, "Updated via hid-sony sysfs"
+        except Exception as exc:
+            return False, str(exc)
+
+    if kind != "dualsense":
+        return False, "Lightbar sysfs LED not found or not writable"
 
     if r == 0 and g == 0 and b == 0:
         rc, out = _run_dualsensectl(["lightbar", "off"], serial=serial)
@@ -463,9 +799,63 @@ def set_attenuation(serial: str, rumble: int, trigger: int) -> Tuple[bool, str]:
     return rc == 0, out
 
 
-def power_off_controller(serial: str) -> Tuple[bool, str]:
+def power_off_controller(serial: str, kind: str = "dualsense") -> Tuple[bool, str]:
+    if kind in ("xbox", "ps3", "ps4", "8bitdo", "razer", "switch_pro"):
+        try:
+            proc = subprocess.run(
+                ["bluetoothctl", "disconnect", serial.upper()],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            out = (proc.stdout or proc.stderr or "").strip()
+            return proc.returncode == 0, out
+        except Exception as exc:
+            return False, str(exc)
     rc, out = _run_dualsensectl(["power-off"], serial=serial)
     return rc == 0, out
+
+
+class BluetoothReorderWorker(QThread):
+    """Disconnect and reconnect Bluetooth controllers in the requested player order."""
+
+    finished_reorder = pyqtSignal(bool, str)
+
+    def __init__(self, ordered_serials: List[str], parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self.ordered_serials = [s.upper() for s in ordered_serials]
+
+    def run(self) -> None:
+        try:
+            for mac in self.ordered_serials:
+                subprocess.run(
+                    ["bluetoothctl", "disconnect", mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+            time.sleep(0.8)
+            failed: List[str] = []
+            for idx, mac in enumerate(self.ordered_serials):
+                if idx > 0:
+                    time.sleep(1.0)
+                proc = subprocess.run(
+                    ["bluetoothctl", "connect", mac],
+                    capture_output=True,
+                    text=True,
+                    timeout=8.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    failed.append(mac)
+            if failed:
+                self.finished_reorder.emit(False, f"Could not reconnect: {', '.join(failed)}")
+            else:
+                self.finished_reorder.emit(True, "Bluetooth controllers reordered")
+        except Exception as exc:
+            self.finished_reorder.emit(False, str(exc))
 
 
 def trigger_rumble(gamepad_path: Optional[str], strong: int = 0x8000, weak: int = 0x8000, duration_ms: int = 350) -> bool:
@@ -499,6 +889,7 @@ class EvdevReaderWorker(QThread):
 
     state_updated = pyqtSignal(object)  # emits InputState
     motion_updated = pyqtSignal(object)  # emits MotionState
+    polling_updated = pyqtSignal(float, float)  # emits (hz, ms)
     activity_detected = pyqtSignal()
     device_disconnected = pyqtSignal(str)
 
@@ -521,21 +912,42 @@ class EvdevReaderWorker(QThread):
         self.motion = MotionState()
         self._current_slot = 0
         self._last_motion_emit = 0.0
+        self._abs_ranges: Dict[int, Tuple[int, int]] = {}
+        self._xbox_bt_axes = False
 
     def stop(self) -> None:
         self._running = False
+
+    def _norm_abs(self, code: int, val: int) -> int:
+        lo, hi = self._abs_ranges.get(code, (0, 255))
+        if hi <= lo:
+            return max(0, min(255, val))
+        norm = int(round(((val - lo) / float(hi - lo)) * 255.0))
+        return max(0, min(255, norm))
 
     def _seed_initial_state(self, gp: Optional[evdev.InputDevice]) -> None:
         if not gp:
             return
         try:
-            abs_info = gp.absinfo
-            self.state.lx = abs_info(ecodes.ABS_X).value
-            self.state.ly = abs_info(ecodes.ABS_Y).value
-            self.state.rx = abs_info(ecodes.ABS_RX).value
-            self.state.ry = abs_info(ecodes.ABS_RY).value
-            self.state.l2 = abs_info(ecodes.ABS_Z).value
-            self.state.r2 = abs_info(ecodes.ABS_RZ).value
+            caps = gp.capabilities()
+            abs_codes = [c[0] if isinstance(c, tuple) else c for c in caps.get(ecodes.EV_ABS, [])]
+            self._xbox_bt_axes = (ecodes.ABS_GAS in abs_codes) or (ecodes.ABS_BRAKE in abs_codes)
+            for code in abs_codes:
+                info = gp.absinfo(code)
+                self._abs_ranges[code] = (info.min, info.max)
+
+            self.state.lx = self._norm_abs(ecodes.ABS_X, gp.absinfo(ecodes.ABS_X).value)
+            self.state.ly = self._norm_abs(ecodes.ABS_Y, gp.absinfo(ecodes.ABS_Y).value)
+            if self._xbox_bt_axes:
+                self.state.rx = self._norm_abs(ecodes.ABS_Z, gp.absinfo(ecodes.ABS_Z).value)
+                self.state.ry = self._norm_abs(ecodes.ABS_RZ, gp.absinfo(ecodes.ABS_RZ).value)
+                self.state.l2 = self._norm_abs(ecodes.ABS_BRAKE, gp.absinfo(ecodes.ABS_BRAKE).value)
+                self.state.r2 = self._norm_abs(ecodes.ABS_GAS, gp.absinfo(ecodes.ABS_GAS).value)
+            else:
+                self.state.rx = self._norm_abs(ecodes.ABS_RX, gp.absinfo(ecodes.ABS_RX).value)
+                self.state.ry = self._norm_abs(ecodes.ABS_RY, gp.absinfo(ecodes.ABS_RY).value)
+                self.state.l2 = self._norm_abs(ecodes.ABS_Z, gp.absinfo(ecodes.ABS_Z).value)
+                self.state.r2 = self._norm_abs(ecodes.ABS_RZ, gp.absinfo(ecodes.ABS_RZ).value)
         except Exception:
             pass
 
@@ -562,9 +974,16 @@ class EvdevReaderWorker(QThread):
             if not fds:
                 return
 
+            poll_times: List[float] = []
+            last_poll_emit = time.monotonic()
+
             while self._running:
                 r, _, _ = select.select(list(fds.keys()), [], [], 0.1)
+                now = time.monotonic()
                 if not r:
+                    if poll_times and now - poll_times[-1] >= 0.8:
+                        poll_times.clear()
+                        self.polling_updated.emit(0.0, 0.0)
                     continue
 
                 changed = False
@@ -581,6 +1000,8 @@ class EvdevReaderWorker(QThread):
 
                     for ev in events:
                         if kind == "gp":
+                            if ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
+                                poll_times.append(ev.timestamp())
                             c, t = self._handle_gamepad_event(ev)
                             changed = changed or c
                             user_touched = user_touched or t
@@ -591,6 +1012,18 @@ class EvdevReaderWorker(QThread):
                         else:
                             if self._handle_motion_event(ev):
                                 motion_changed = True
+
+                if now - last_poll_emit >= 0.4:
+                    last_poll_emit = now
+                    if len(poll_times) >= 2:
+                        span = poll_times[-1] - poll_times[0]
+                        if span > 0:
+                            hz = (len(poll_times) - 1) / span
+                            self.polling_updated.emit(hz, 1000.0 / hz)
+                        poll_times.clear()
+                    elif poll_times and now - poll_times[-1] >= 0.8:
+                        poll_times.clear()
+                        self.polling_updated.emit(0.0, 0.0)
 
                 if user_touched:
                     self.activity_detected.emit()
@@ -664,6 +1097,16 @@ class EvdevReaderWorker(QThread):
                 self.state.l3 = pressed
             elif code == ecodes.BTN_THUMBR:
                 self.state.r3 = pressed
+            elif code == ecodes.KEY_RECORD:
+                self.state.share = pressed
+            elif code == getattr(ecodes, "BTN_DPAD_UP", -1):
+                self.state.dpad_y = -1 if pressed else (1 if self.state.dpad_y > 0 else 0)
+            elif code == getattr(ecodes, "BTN_DPAD_DOWN", -1):
+                self.state.dpad_y = 1 if pressed else (-1 if self.state.dpad_y < 0 else 0)
+            elif code == getattr(ecodes, "BTN_DPAD_LEFT", -1):
+                self.state.dpad_x = -1 if pressed else (1 if self.state.dpad_x > 0 else 0)
+            elif code == getattr(ecodes, "BTN_DPAD_RIGHT", -1):
+                self.state.dpad_x = 1 if pressed else (-1 if self.state.dpad_x < 0 else 0)
             else:
                 return False, False
             return True, True
@@ -671,29 +1114,35 @@ class EvdevReaderWorker(QThread):
         if ev.type == ecodes.EV_ABS:
             code = ev.code
             if code == ecodes.ABS_X:
-                changed = self.state.lx != val
-                self.state.lx = val
-                touched = abs(val - 128) > self.STICK_DEADZONE
+                nval = self._norm_abs(code, val)
+                changed = self.state.lx != nval
+                self.state.lx = nval
+                touched = abs(nval - 128) > self.STICK_DEADZONE
             elif code == ecodes.ABS_Y:
-                changed = self.state.ly != val
-                self.state.ly = val
-                touched = abs(val - 128) > self.STICK_DEADZONE
-            elif code == ecodes.ABS_RX:
-                changed = self.state.rx != val
-                self.state.rx = val
-                touched = abs(val - 128) > self.STICK_DEADZONE
-            elif code == ecodes.ABS_RY:
-                changed = self.state.ry != val
-                self.state.ry = val
-                touched = abs(val - 128) > self.STICK_DEADZONE
-            elif code == ecodes.ABS_Z:
-                changed = self.state.l2 != val
-                self.state.l2 = val
-                touched = val > self.TRIGGER_THRESHOLD
-            elif code == ecodes.ABS_RZ:
-                changed = self.state.r2 != val
-                self.state.r2 = val
-                touched = val > self.TRIGGER_THRESHOLD
+                nval = self._norm_abs(code, val)
+                changed = self.state.ly != nval
+                self.state.ly = nval
+                touched = abs(nval - 128) > self.STICK_DEADZONE
+            elif code == ecodes.ABS_RX or (self._xbox_bt_axes and code == ecodes.ABS_Z):
+                nval = self._norm_abs(code, val)
+                changed = self.state.rx != nval
+                self.state.rx = nval
+                touched = abs(nval - 128) > self.STICK_DEADZONE
+            elif code == ecodes.ABS_RY or (self._xbox_bt_axes and code == ecodes.ABS_RZ):
+                nval = self._norm_abs(code, val)
+                changed = self.state.ry != nval
+                self.state.ry = nval
+                touched = abs(nval - 128) > self.STICK_DEADZONE
+            elif (not self._xbox_bt_axes and code == ecodes.ABS_Z) or (self._xbox_bt_axes and code == ecodes.ABS_BRAKE):
+                nval = self._norm_abs(code, val)
+                changed = self.state.l2 != nval
+                self.state.l2 = nval
+                touched = nval > self.TRIGGER_THRESHOLD
+            elif (not self._xbox_bt_axes and code == ecodes.ABS_RZ) or (self._xbox_bt_axes and code == ecodes.ABS_GAS):
+                nval = self._norm_abs(code, val)
+                changed = self.state.r2 != nval
+                self.state.r2 = nval
+                touched = nval > self.TRIGGER_THRESHOLD
             elif code == ecodes.ABS_HAT0X:
                 changed = self.state.dpad_x != val
                 self.state.dpad_x = val

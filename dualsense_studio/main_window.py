@@ -45,6 +45,7 @@ from PyQt6.QtWidgets import (
 
 from . import __version__
 from .backend import (
+    BluetoothReorderWorker,
     ControllerDevice,
     EvdevReaderWorker,
     InputState,
@@ -57,6 +58,7 @@ from .backend import (
     power_off_controller,
     read_battery,
     read_info,
+    read_xbox_info,
     set_attenuation,
     set_lightbar,
     set_lightbar_state,
@@ -71,6 +73,7 @@ from .backend import (
 )
 from .controller_widget import DualSenseWidget
 from .dsu_server import DsuServer
+from .remapper import VirtualRemapper
 
 CONFIG_PATH = Path.home() / ".config" / "dualsense-studio" / "settings.json"
 AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dualsense-studio.desktop"
@@ -436,10 +439,12 @@ class _ControllerRingWidget(QWidget):
         self.setFixedSize(26, 26)
         self._ring_color = QColor("#22c55e")
         self._connected = True
+        self._kind = "dualsense"
 
-    def set_status(self, ring_color: QColor, connected: bool) -> None:
+    def set_status(self, ring_color: QColor, connected: bool, kind: str = "dualsense") -> None:
         self._ring_color = ring_color
         self._connected = connected
+        self._kind = kind
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
@@ -451,6 +456,12 @@ class _ControllerRingWidget(QWidget):
         p.setPen(QPen(self._ring_color, 1.8))
         p.setBrush(QColor("#0b1220"))
         p.drawEllipse(QPointF(cx, cy), r, r)
+
+        if self._kind == "xbox":
+            p.setPen(QPen(QColor("#4ade80"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(cx - 4.2, cy - 4.2), QPointF(cx + 4.2, cy + 4.2))
+            p.drawLine(QPointF(cx + 4.2, cy - 4.2), QPointF(cx - 4.2, cy + 4.2))
+            return
 
         # Draw mini outlined DualSense matching the main DualSenseWidget
         p.save()
@@ -490,10 +501,14 @@ class ControllerCard(QFrame):
 
     clicked = pyqtSignal(str)
     power_off_requested = pyqtSignal(str)
+    make_player1_requested = pyqtSignal(str)
 
     def __init__(self, device: Optional[ControllerDevice], profile_name: str, selected: bool, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._serial = device.serial if device else ""
+        self._kind = device.kind if device else "dualsense"
+        self._connection = device.connection if device else ""
+        self._player_num = device.player_num if device else None
         self.setCursor(Qt.CursorShape.PointingHandCursor if device else Qt.CursorShape.ArrowCursor)
         self.setMinimumWidth(250)
         self.setMaximumWidth(295)
@@ -523,9 +538,28 @@ class ControllerCard(QFrame):
         info_col.setSpacing(0)
         info_col.setContentsMargins(0, 0, 0, 0)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(5)
+
         self.title_lbl = QLabel(device.name if device else "No Controller Connected")
         self.title_lbl.setStyleSheet("font-size: 11px; font-weight: bold; color: #f8fafc;")
-        info_col.addWidget(self.title_lbl)
+        title_row.addWidget(self.title_lbl)
+
+        self.player_badge = QLabel(f"P{self._player_num}" if self._player_num else "")
+        self.player_badge.setFixedHeight(14)
+        p_bg = "#0284c7" if self._player_num == 1 else "#334155"
+        p_fg = "#f8fafc" if self._player_num == 1 else "#cbd5e1"
+        self.player_badge.setStyleSheet(
+            f"font-size: 9px; font-weight: bold; color: {p_fg}; background-color: {p_bg}; "
+            "border-radius: 4px; padding: 0px 4px;"
+        )
+        self.player_badge.setVisible(self._player_num is not None)
+        if self._player_num is not None:
+            self.player_badge.setToolTip("Player slot (right-click card to reorder Bluetooth controllers)")
+        title_row.addWidget(self.player_badge)
+        title_row.addStretch()
+        info_col.addLayout(title_row)
 
         self.profile_lbl = QLabel(profile_name if device else "Connect via Bluetooth or USB")
         self.profile_lbl.setStyleSheet("font-size: 10px; font-weight: 600; color: #c084fc;")
@@ -600,15 +634,27 @@ class ControllerCard(QFrame):
             f"QProgressBar::chunk {{ background-color: {ring_col.name()}; border-radius: 3px; }}"
         )
 
-        self.ring.set_status(ring_col, True)
-        conn_icon = "ᛒ BT" if connection.lower() == "bluetooth" else "USB"
+        self.ring.set_status(ring_col, True, self._kind)
+        conn_icon = "ᛒ BT" if connection.lower() == "bluetooth" else ("Adapter" if "adapter" in connection.lower() else "USB")
         self.meta_lbl.setText(f"{self._serial.upper()}  •  {conn_icon}")
         self.power_btn.setEnabled(connection.lower() == "bluetooth")
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if self._serial:
+        if self._serial and event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self._serial)
         super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # type: ignore[override]
+        if not self._serial or self._connection.lower() != "bluetooth":
+            return
+        menu = QMenu(self)
+        act = menu.addAction("Set as Player 1 (Reconnect Bluetooth)")
+        if self._player_num == 1:
+            act.setEnabled(False)
+            act.setText("Already Player 1")
+        chosen = menu.exec(event.globalPos())
+        if chosen is act:
+            self.make_player1_requested.emit(self._serial)
 
 
 class TiltBubbleWidget(QWidget):
@@ -670,9 +716,11 @@ class MainWindow(QMainWindow):
         self._last_mic_battery_state: Optional[str] = None
         self._aurora_phase = 0.0
         self._dsu = DsuServer()
+        self._remapper = VirtualRemapper()
         self._update_worker: Optional[UpdateCheckWorker] = None
         self._tray: Optional[QSystemTrayIcon] = None
         self._tray_battery_act: Optional[QAction] = None
+        self._tray_devices_menu: Optional[QMenu] = None
         self._tray_profiles_menu: Optional[QMenu] = None
 
         self._settings: Dict[str, object] = self._load_settings()
@@ -800,6 +848,10 @@ class MainWindow(QMainWindow):
         self.drift_label = QLabel("LS Drift: 0.0%  |  RS Drift: 0.0%")
         self.drift_label.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 12px;")
         drift_row.addWidget(self.drift_label)
+
+        self.poll_label = QLabel("  |  Poll: -- Hz")
+        self.poll_label.setStyleSheet("color: #38bdf8; font-family: monospace; font-size: 12px;")
+        drift_row.addWidget(self.poll_label)
         drift_row.addStretch()
 
         self.circularity_cb = QCheckBox("Circularity Trace")
@@ -934,8 +986,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(lb_group)
 
         # Player & Mic LEDs
-        leds_group = QGroupBox("Player && Microphone LEDs")
-        form = QFormLayout(leds_group)
+        self.leds_group = QGroupBox("Player && Microphone LEDs")
+        form = QFormLayout(self.leds_group)
 
         self.player_leds_combo = QComboBox()
         for i in range(8):
@@ -952,7 +1004,7 @@ class MainWindow(QMainWindow):
         self.mic_led_combo.currentTextChanged.connect(self._on_mic_led_changed)
         form.addRow("Mic LED:", self.mic_led_combo)
 
-        layout.addWidget(leds_group)
+        layout.addWidget(self.leds_group)
         layout.addStretch()
         return tab
 
@@ -1060,6 +1112,26 @@ class MainWindow(QMainWindow):
         tune_form.addRow("Saturation:", sat_row)
 
         layout.addWidget(tune_group)
+
+        uinput_group = QGroupBox("System-Wide Virtual Controller (uinput)")
+        uinput_layout = QVBoxLayout(uinput_group)
+
+        self.uinput_cb = QCheckBox("Apply Deadzones && Remapping System-Wide (Virtual Controller)")
+        self.uinput_cb.toggled.connect(self._on_uinput_toggled)
+        uinput_layout.addWidget(self.uinput_cb)
+
+        self.swap_ab_xy_cb = QCheckBox("Swap A/B && X/Y (Nintendo ↔ Xbox layout)")
+        self.swap_ab_xy_cb.setChecked(bool(self._settings.get("swap_ab_xy", False)))
+        self.swap_ab_xy_cb.toggled.connect(self._on_swap_ab_xy_toggled)
+        self._remapper.set_swap_ab_xy(self.swap_ab_xy_cb.isChecked())
+        uinput_layout.addWidget(self.swap_ab_xy_cb)
+
+        self.uinput_status_lbl = QLabel("Off — creates a virtual Xbox 360 gamepad when enabled")
+        self.uinput_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.uinput_status_lbl.setWordWrap(True)
+        uinput_layout.addWidget(self.uinput_status_lbl)
+
+        layout.addWidget(uinput_group)
         layout.addStretch()
 
         self._select_dz_target("L3")
@@ -1327,8 +1399,8 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(auto_group)
 
-        batt_group = QGroupBox("Battery Alerts && Lightbar Mode")
-        batt_layout = QVBoxLayout(batt_group)
+        self.batt_group = QGroupBox("Battery Alerts && Lightbar Mode")
+        batt_layout = QVBoxLayout(self.batt_group)
 
         self.low_batt_cb = QCheckBox("Notify when battery is low")
         self.low_batt_cb.setChecked(bool(self._settings.get("low_battery_notify", True)))
@@ -1355,7 +1427,7 @@ class MainWindow(QMainWindow):
         self.mic_batt_cb.toggled.connect(self._on_battery_prefs_changed)
         batt_layout.addWidget(self.mic_batt_cb)
 
-        layout.addWidget(batt_group)
+        layout.addWidget(self.batt_group)
 
         info_group = QGroupBox("Controller Hardware && Firmware")
         info_layout = QVBoxLayout(info_group)
@@ -1486,12 +1558,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(ver_lbl)
 
         desc_lbl = QLabel(
-            "Native Linux manager and input tester for Sony PS5 DualSense controllers.\n\n"
-            "• Live button, D-pad, analog stick, drift, circularity, trigger & touchpad testing\n"
-            "• Lightbar RGB, Horizon Aurora cycle, Player/Mic LEDs & saved profiles\n"
-            "• Adaptive trigger effects, left/right rumble testing & audio/mic controls\n"
-            "• Bluetooth 15-minute idle auto power-off & battery alerts\n"
-            "• Built-in CemuHook / DSU UDP motion server for emulators"
+            "Native Linux controller manager and live input tester for DualSense, DualShock 4/3, "
+            "Xbox, Switch Pro, 8BitDo, and Razer controllers.\n\n"
+            "• Model-aware live tester with stick drift, circularity trace, polling rate (Hz) & rumble\n"
+            "• Deadzone & saturation tuning with system-wide uinput virtual controller & A/B↔X/Y swap\n"
+            "• DualSense & DS4 Lightbar RGB, Aurora cycle, adaptive triggers, audio/mic & profiles\n"
+            "• Built-in CemuHook / DSU UDP motion server for emulators\n"
+            "• P1/P2 player slot tracking, Bluetooth reordering, idle auto power-off & tray quick-status"
         )
         desc_lbl.setWordWrap(True)
         desc_lbl.setStyleSheet(
@@ -1500,7 +1573,7 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(desc_lbl)
 
-        tech_lbl = QLabel("Powered by Python, PyQt6, evdev, dualsensectl & hid-playstation")
+        tech_lbl = QLabel("Powered by Python, PyQt6, evdev, uinput, dualsensectl & Linux HID drivers")
         tech_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tech_lbl.setStyleSheet("font-size: 12px; color: #64748b;")
         layout.addWidget(tech_lbl)
@@ -1675,6 +1748,7 @@ class MainWindow(QMainWindow):
         self._tray_battery_act = QAction("Battery: --%", self)
         self._tray_battery_act.setEnabled(False)
         menu.addAction(self._tray_battery_act)
+        self._tray_devices_menu = menu.addMenu("Connected Controllers")
         menu.addSeparator()
 
         colors_menu = menu.addMenu("Color Presets")
@@ -1741,12 +1815,72 @@ class MainWindow(QMainWindow):
 
         active_serial = self._active_device.serial if self._active_device else self._devices[0].serial
         for dev in self._devices:
-            card = ControllerCard(dev, self._active_profile_name, dev.serial == active_serial)
+            prof_txt = self._card_subtitle(dev)
+            card = ControllerCard(dev, prof_txt, dev.serial == active_serial)
             card.clicked.connect(self._on_card_clicked)
             card.power_off_requested.connect(self._on_power_off_serial)
+            card.make_player1_requested.connect(self._on_make_player1)
             self._cards[dev.serial] = card
             self.cards_layout.addWidget(card)
         self.cards_layout.addStretch()
+        self._update_tray_quick_status()
+
+    def _update_tray_quick_status(self) -> None:
+        if self._tray is None:
+            return
+        if not self._devices:
+            self._tray.setToolTip("Horizon Controller Manager — No controllers connected")
+        else:
+            tip_parts = []
+            for d in self._devices:
+                p_lbl = f"P{d.player_num} " if d.player_num else ""
+                b_lbl = f"{d.battery_level}%" if d.battery_level is not None else "--%"
+                if d.battery_status in ("charging", "full"):
+                    b_lbl = f"⚡{b_lbl}"
+                tip_parts.append(f"{p_lbl}{d.name}: {b_lbl}")
+            self._tray.setToolTip("Horizon Controller Manager\n" + "\n".join(tip_parts))
+
+        if self._tray_devices_menu is not None:
+            self._tray_devices_menu.clear()
+            if not self._devices:
+                empty_act = QAction("No controllers connected", self)
+                empty_act.setEnabled(False)
+                self._tray_devices_menu.addAction(empty_act)
+            else:
+                for d in self._devices:
+                    p_lbl = f"P{d.player_num} " if d.player_num else ""
+                    b_lbl = f"{d.battery_level}%" if d.battery_level is not None else "--%"
+                    if d.battery_status in ("charging", "full"):
+                        b_lbl = f"⚡ {b_lbl}"
+                    act = QAction(f"{p_lbl}{d.name} ({d.connection}) — {b_lbl}", self)
+                    act.setCheckable(True)
+                    act.setChecked(self._active_device is not None and self._active_device.serial == d.serial)
+                    act.triggered.connect(lambda _c=False, s=d.serial: self._on_card_clicked(s))
+                    self._tray_devices_menu.addAction(act)
+
+    @staticmethod
+    def _card_subtitle_for_xbox(dev: ControllerDevice) -> str:
+        return {
+            "xbox_series": "Xbox Series X|S",
+            "xbox_elite": "Xbox Elite",
+            "xbox_one": "Xbox One",
+            "xbox_360": "Xbox 360",
+        }.get(dev.model, "Xbox Controller")
+
+    def _card_subtitle(self, dev: ControllerDevice) -> str:
+        if dev.kind == "xbox":
+            return self._card_subtitle_for_xbox(dev)
+        if dev.kind == "ps4":
+            return {"ps4_v2": "DualShock 4 v2", "ps4_v1": "DualShock 4 v1"}.get(dev.model, "DualShock 4")
+        if dev.kind == "ps3":
+            return "DualShock 3"
+        if dev.kind == "8bitdo":
+            return "8BitDo SN30 / Pro" if dev.model == "8bitdo_sn30" else "8BitDo Ultimate"
+        if dev.kind == "razer":
+            return "Razer Raiju" if dev.model == "razer_raiju" else "Razer Wolverine"
+        if dev.kind == "switch_pro":
+            return "Switch Pro"
+        return self._active_profile_name
 
     def _on_card_clicked(self, serial: str) -> None:
         for dev in self._devices:
@@ -1754,6 +1888,21 @@ class MainWindow(QMainWindow):
                 self._select_device(dev, apply_saved_color=True)
                 self._rebuild_controller_cards()
                 return
+
+    def _on_make_player1(self, serial: str) -> None:
+        bt_devs = [d for d in self._devices if d.connection.lower() == "bluetooth"]
+        if len(bt_devs) < 2:
+            self.statusBar().showMessage("Connect at least 2 Bluetooth controllers to reorder player slots")
+            return
+        ordered = [serial] + [d.serial for d in bt_devs if d.serial != serial]
+        self.statusBar().showMessage("Reordering Bluetooth controllers for Player 1...")
+        self._bt_reorder_worker = BluetoothReorderWorker(ordered, self)
+        self._bt_reorder_worker.finished_reorder.connect(self._on_bt_reorder_finished)
+        self._bt_reorder_worker.start()
+
+    def _on_bt_reorder_finished(self, ok: bool, msg: str) -> None:
+        self.statusBar().showMessage(msg)
+        QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=True))
 
     def refresh_devices(self, apply_saved_color: bool = True) -> None:
         self._stop_reader()
@@ -1820,32 +1969,70 @@ class MainWindow(QMainWindow):
             return
         r, g, b = self._current_rgb
         bright = self.brightness_slider.value()
-        set_lightbar(serial, r, g, b, bright)
-        set_player_leds(serial, int(self.player_leds_combo.currentData()))
-        set_mic_led(serial, self.mic_led_combo.currentText())
+        set_lightbar(serial, r, g, b, bright, kind=self._active_device.kind if self._active_device else "dualsense")
+        if self._active_device and self._active_device.kind == "dualsense":
+            set_player_leds(serial, int(self.player_leds_combo.currentData()))
+            set_mic_led(serial, self.mic_led_combo.currentText())
+
+    def _update_sidebar_for_kind(self, kind: str) -> None:
+        hidden_tabs: set[str]
+        if kind in ("xbox", "8bitdo", "razer"):
+            hidden_tabs = {"Colors & LEDs", "Triggers", "Audio & Mic", "Motion", "Profiles"}
+        elif kind == "ps3":
+            hidden_tabs = {"Colors & LEDs", "Triggers", "Audio & Mic", "Profiles"}
+        elif kind == "switch_pro":
+            hidden_tabs = {"Colors & LEDs", "Triggers", "Audio & Mic", "Profiles"}
+        elif kind == "ps4":
+            hidden_tabs = {"Triggers", "Audio & Mic", "Profiles"}
+        else:
+            hidden_tabs = set()
+
+        has_lightbar = kind in ("dualsense", "ps4")
+        self.leds_group.setVisible(kind == "dualsense")
+        self.batt_group.setTitle("Battery Alerts && Lightbar Mode" if has_lightbar else "Battery Alerts")
+        self.batt_color_cb.setVisible(has_lightbar)
+        self.mic_batt_cb.setVisible(kind == "dualsense")
+        for i in range(self.nav_list.count()):
+            item = self.nav_list.item(i)
+            if item is not None:
+                item.setHidden(item.text() in hidden_tabs)
+        cur_item = self.nav_list.currentItem()
+        if cur_item is not None and cur_item.isHidden():
+            for i in range(self.nav_list.count()):
+                it = self.nav_list.item(i)
+                if it is not None and not it.isHidden():
+                    self.nav_list.setCurrentRow(i)
+                    break
 
     def _select_device(self, dev: ControllerDevice, apply_saved_color: bool) -> None:
         self._stop_reader()
         self._active_device = dev
         self._dsu.update_device(dev)
         self._reset_idle_timer()
-        self._load_controller_appearance(dev.serial)
-        self._save_controller_appearance()
-        self._save_settings()
+
+        self.controller_widget.set_controller_kind(dev.kind, dev.model)
+        self._update_sidebar_for_kind(dev.kind)
+
+        if dev.kind in ("dualsense", "ps4"):
+            self._load_controller_appearance(dev.serial)
+            self._save_controller_appearance()
+            self._save_settings()
+            self.fw_info_lbl.setText(read_info(dev.serial) if dev.kind == "dualsense" else read_xbox_info(dev))
+            self._update_udev_banner()
+            if apply_saved_color:
+                self._apply_saved_appearance(dev.serial)
+                QTimer.singleShot(800, lambda s=dev.serial: self._apply_saved_appearance(s))
+        else:
+            self.fw_info_lbl.setText(read_xbox_info(dev))
+            self.udev_banner.setVisible(False)
 
         self._update_battery_ui(dev.battery_level, dev.battery_status)
-        self.fw_info_lbl.setText(read_info(dev.serial))
-        self._update_udev_banner()
-
-        if apply_saved_color:
-            self._apply_saved_appearance(dev.serial)
-            # Re-apply after 800ms in case hid-playstation/udev finishes initializing after BT connect
-            QTimer.singleShot(800, lambda s=dev.serial: self._apply_saved_appearance(s))
 
         if dev.gamepad_path or dev.touchpad_path or dev.motion_path:
             self._reader = EvdevReaderWorker(dev.gamepad_path, dev.touchpad_path, dev.motion_path)
             self._reader.state_updated.connect(self._on_input_state)
             self._reader.motion_updated.connect(self._on_motion_state)
+            self._reader.polling_updated.connect(self._on_polling_updated)
             self._reader.activity_detected.connect(self._reset_idle_timer)
             self._reader.device_disconnected.connect(self._on_evdev_disconnected)
             self._reader.start()
@@ -1863,6 +2050,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Controller disconnected")
         QTimer.singleShot(500, lambda: self.refresh_devices(apply_saved_color=False))
 
+    def _on_polling_updated(self, hz: float, ms: float) -> None:
+        if hz <= 0.0:
+            self.poll_label.setText("  |  Poll: -- Hz")
+        else:
+            self.poll_label.setText(f"  |  Poll: {hz:.0f} Hz ({ms:.1f} ms)")
+
     def _on_input_state(self, state: InputState) -> None:
         self._last_raw_input = state
         # Apply deadzone & saturation adjustments for DSU output
@@ -1872,7 +2065,31 @@ class MainWindow(QMainWindow):
         adj_state.l2, *_ = _adjust_trigger(state.l2, self._get_dz_config("L2"))
         adj_state.r2, *_ = _adjust_trigger(state.r2, self._get_dz_config("R2"))
         self._dsu.update_input(adj_state)
+        if self._remapper.is_running:
+            self._remapper.update(state, self._settings.get("deadzones", {}))  # type: ignore[arg-type]
         self._update_dz_labels_and_preview()
+
+    def _on_uinput_toggled(self, checked: bool) -> None:
+        if checked:
+            ok, msg = self._remapper.start()
+            if ok:
+                self.uinput_status_lbl.setText("Active — Horizon Virtual Controller is publishing processed inputs")
+                self.uinput_status_lbl.setStyleSheet("color: #4ade80; font-size: 11px;")
+            else:
+                self.uinput_cb.blockSignals(True)
+                self.uinput_cb.setChecked(False)
+                self.uinput_cb.blockSignals(False)
+                self.uinput_status_lbl.setText(f"Could not start uinput: {msg}")
+                self.uinput_status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
+        else:
+            self._remapper.stop()
+            self.uinput_status_lbl.setText("Off — creates a virtual Xbox 360 gamepad when enabled")
+            self.uinput_status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+
+    def _on_swap_ab_xy_toggled(self, checked: bool) -> None:
+        self._settings["swap_ab_xy"] = checked
+        self._remapper.set_swap_ab_xy(checked)
+        self._save_settings()
 
         self.controller_widget.set_input_state(state)
         t0 = state.touches.get(0, (False, 0, 0))
@@ -1904,20 +2121,23 @@ class MainWindow(QMainWindow):
             if list_controllers():
                 self.refresh_devices(apply_saved_color=True)
             return
-        level, status = read_battery(self._active_device.serial)
+        level, status = read_battery(self._active_device.serial, self._active_device.kind)
         self._update_battery_ui(level, status)
 
     def _update_battery_ui(self, level: Optional[int], status: str) -> None:
         if level is None:
             return
-        if self._active_device is not None and self._active_device.serial in self._cards:
-            self._cards[self._active_device.serial].update_status(
-                level, status, self._active_device.connection, self._active_profile_name
-            )
+        if self._active_device is not None:
+            self._active_device.battery_level = level
+            self._active_device.battery_status = status
+            if self._active_device.serial in self._cards:
+                prof_txt = self._card_subtitle(self._active_device)
+                self._cards[self._active_device.serial].update_status(
+                    level, status, self._active_device.connection, prof_txt
+                )
         if self._tray_battery_act is not None:
             self._tray_battery_act.setText(f"Battery: {level}% ({status.capitalize()})")
-        if self._tray:
-            self._tray.setToolTip(f"Horizon Controller Manager — Battery: {level}% ({status})")
+        self._update_tray_quick_status()
 
         # Low-battery notification
         thresh = self.low_batt_spin.value()
@@ -1934,8 +2154,8 @@ class MainWindow(QMainWindow):
         elif level > thresh or status in ("charging", "full"):
             self._low_battery_notified = False
 
-        # Battery-color lightbar mode
-        if self.batt_color_cb.isChecked() and self._active_device is not None:
+        # Battery-color lightbar mode (DualSense & DualShock 4)
+        if self.batt_color_cb.isChecked() and self._active_device is not None and self._active_device.kind in ("dualsense", "ps4"):
             if level <= thresh:
                 rgb = (235, 45, 70)
             elif level <= 50:
@@ -1945,8 +2165,8 @@ class MainWindow(QMainWindow):
             if list(rgb) != self._current_rgb:
                 self._apply_lightbar(*rgb)
 
-        # Mic LED battery indicator mode
-        if self.mic_batt_cb.isChecked() and self._active_device is not None:
+        # Mic LED battery indicator mode (DualSense only)
+        if self.mic_batt_cb.isChecked() and self._active_device is not None and self._active_device.kind == "dualsense":
             if status not in ("charging", "full") and level <= thresh:
                 mic_target = "pulse"
             elif status in ("charging", "full"):
@@ -1980,7 +2200,7 @@ class MainWindow(QMainWindow):
         if remaining == 0 and not self._auto_off_triggered:
             self._auto_off_triggered = True
             serial = self._active_device.serial
-            ok, msg = power_off_controller(serial)
+            ok, msg = power_off_controller(serial, self._active_device.kind)
             if ok:
                 self.statusBar().showMessage(f"Controller {serial} powered off after inactivity")
                 if self._tray:
@@ -2052,7 +2272,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
         r, g, b = self._current_rgb
         if self._active_device:
-            set_lightbar(self._active_device.serial, r, g, b, value)
+            set_lightbar(self._active_device.serial, r, g, b, value, kind=self._active_device.kind)
 
     def _apply_lightbar(self, r: int, g: int, b: int, disable: bool = False) -> None:
         self._current_rgb = [r, g, b]
@@ -2064,9 +2284,11 @@ class MainWindow(QMainWindow):
 
         if self._active_device:
             if disable:
-                ok, msg = set_lightbar(self._active_device.serial, 0, 0, 0, 0)
+                ok, msg = set_lightbar(self._active_device.serial, 0, 0, 0, 0, kind=self._active_device.kind)
             else:
-                ok, msg = set_lightbar(self._active_device.serial, r, g, b, self.brightness_slider.value())
+                ok, msg = set_lightbar(
+                    self._active_device.serial, r, g, b, self.brightness_slider.value(), kind=self._active_device.kind
+                )
             self.statusBar().showMessage("Lightbar updated" if ok else f"Lightbar error: {msg}")
 
     def _on_player_leds_changed(self, _idx: int) -> None:
@@ -2123,7 +2345,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No gamepad device available for rumble")
             return
         ok = trigger_rumble(self._active_device.gamepad_path, strong=strong, weak=weak)
-        self.statusBar().showMessage(f"Rumble test ({label}) played" if ok else "Rumble test failed")
+        if ok:
+            self.statusBar().showMessage(f"Rumble test ({label}) played")
+        elif self._active_device.kind == "xbox" and self._active_device.connection.lower() == "bluetooth":
+            self.statusBar().showMessage("Rumble not supported over Bluetooth on stock driver (use USB for rumble)")
+        else:
+            self.statusBar().showMessage("Rumble test failed")
 
     def _on_options_dsu_toggled(self, checked: bool) -> None:
         if self.dsu_cb.isChecked() != checked:
@@ -2307,7 +2534,7 @@ class MainWindow(QMainWindow):
 
     def _tray_power_off(self) -> None:
         if self._active_device:
-            ok, msg = power_off_controller(self._active_device.serial)
+            ok, msg = power_off_controller(self._active_device.serial, self._active_device.kind)
             self.statusBar().showMessage("Controller powered off" if ok else f"Power off failed: {msg}")
             if ok:
                 QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))
@@ -2319,13 +2546,22 @@ class MainWindow(QMainWindow):
     def _on_power_off_serial(self, serial: str) -> None:
         if not serial:
             return
+        kind = next((d.kind for d in self._devices if d.serial == serial), "dualsense")
+        label = {
+            "xbox": "Xbox",
+            "ps4": "DualShock 4",
+            "ps3": "DualShock 3",
+            "8bitdo": "8BitDo",
+            "razer": "Razer",
+            "switch_pro": "Switch Pro",
+        }.get(kind, "DualSense")
         reply = QMessageBox.question(
             self,
             "Power Off Controller",
-            f"Turn off DualSense controller {serial} now?",
+            f"Turn off {label} controller {serial} now?",
         )
         if reply == QMessageBox.StandardButton.Yes:
-            ok, msg = power_off_controller(serial)
+            ok, msg = power_off_controller(serial, kind)
             self.statusBar().showMessage("Controller powered off" if ok else f"Power off failed: {msg}")
             if ok:
                 QTimer.singleShot(800, lambda: self.refresh_devices(apply_saved_color=False))
@@ -2367,7 +2603,9 @@ class MainWindow(QMainWindow):
             self._update_udev_banner()
             if self._active_device:
                 r, g, b = self._current_rgb
-                set_lightbar(self._active_device.serial, r, g, b, self.brightness_slider.value())
+                set_lightbar(
+                    self._active_device.serial, r, g, b, self.brightness_slider.value(), kind=self._active_device.kind
+                )
             self.statusBar().showMessage("LED udev rules installed and applied")
         else:
             QMessageBox.warning(
@@ -2390,6 +2628,7 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._stop_reader()
+        self._remapper.stop()
         self._dsu.stop()
         if self._tray:
             self._tray.hide()
@@ -2402,5 +2641,6 @@ class MainWindow(QMainWindow):
             self.hide()
             return
         self._stop_reader()
+        self._remapper.stop()
         self._dsu.stop()
         super().closeEvent(event)
