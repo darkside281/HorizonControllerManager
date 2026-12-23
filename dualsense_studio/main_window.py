@@ -2088,6 +2088,18 @@ class MainWindow(QMainWindow):
             self._remapper.update(state, self._settings.get("deadzones", {}))  # type: ignore[arg-type]
         self._update_dz_labels_and_preview()
 
+        self.controller_widget.set_input_state(state)
+        t0 = state.touches.get(0, (False, 0, 0))
+        touch_str = f"({t0[1]}, {t0[2]})" if t0[0] else "--"
+        self.telem_label.setText(
+            f"LS: ({state.lx:3d}, {state.ly:3d})  |  "
+            f"RS: ({state.rx:3d}, {state.ry:3d})  |  "
+            f"L2: {state.l2:3d}  |  R2: {state.r2:3d}  |  Touch: {touch_str}"
+        )
+        ldrift = math.hypot((state.lx - 127.5) / 127.5, (state.ly - 127.5) / 127.5) * 100.0
+        rdrift = math.hypot((state.rx - 127.5) / 127.5, (state.ry - 127.5) / 127.5) * 100.0
+        self.drift_label.setText(f"LS Drift: {ldrift:.1f}%  |  RS Drift: {rdrift:.1f}%")
+
     def _on_uinput_toggled(self, checked: bool) -> None:
         if checked:
             ok, msg = self._remapper.start()
@@ -2109,18 +2121,6 @@ class MainWindow(QMainWindow):
         self._settings["swap_ab_xy"] = checked
         self._remapper.set_swap_ab_xy(checked)
         self._save_settings()
-
-        self.controller_widget.set_input_state(state)
-        t0 = state.touches.get(0, (False, 0, 0))
-        touch_str = f"({t0[1]}, {t0[2]})" if t0[0] else "--"
-        self.telem_label.setText(
-            f"LS: ({state.lx:3d}, {state.ly:3d})  |  "
-            f"RS: ({state.rx:3d}, {state.ry:3d})  |  "
-            f"L2: {state.l2:3d}  |  R2: {state.r2:3d}  |  Touch: {touch_str}"
-        )
-        ldrift = math.hypot((state.lx - 127.5) / 127.5, (state.ly - 127.5) / 127.5) * 100.0
-        rdrift = math.hypot((state.rx - 127.5) / 127.5, (state.ry - 127.5) / 127.5) * 100.0
-        self.drift_label.setText(f"LS Drift: {ldrift:.1f}%  |  RS Drift: {rdrift:.1f}%")
 
     def _on_motion_state(self, motion: MotionState) -> None:
         self._dsu.update_motion(motion)

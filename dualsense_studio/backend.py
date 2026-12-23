@@ -960,9 +960,17 @@ class EvdevReaderWorker(QThread):
 
         try:
             if self.gamepad_path and os.path.exists(self.gamepad_path):
-                gp = evdev.InputDevice(self.gamepad_path)
-                fds[gp.fd] = ("gp", gp)
-                self._seed_initial_state(gp)
+                for attempt in range(6):
+                    try:
+                        gp = evdev.InputDevice(self.gamepad_path)
+                        break
+                    except PermissionError:
+                        if attempt == 5 or not self._running:
+                            raise
+                        time.sleep(0.25)
+                if gp is not None:
+                    fds[gp.fd] = ("gp", gp)
+                    self._seed_initial_state(gp)
             if self.touchpad_path and os.path.exists(self.touchpad_path):
                 tp = evdev.InputDevice(self.touchpad_path)
                 fds[tp.fd] = ("tp", tp)
@@ -1002,7 +1010,7 @@ class EvdevReaderWorker(QThread):
                     for ev in events:
                         if kind == "gp":
                             if ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
-                                poll_times.append(ev.timestamp())
+                                poll_times.append(time.monotonic())
                             c, t = self._handle_gamepad_event(ev)
                             changed = changed or c
                             user_touched = user_touched or t
