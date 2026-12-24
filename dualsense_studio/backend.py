@@ -510,6 +510,11 @@ def check_led_permissions(serial: Optional[str] = None) -> Tuple[bool, str]:
             if rule_installed:
                 return False, "udev rule exists, but sysfs LEDs are not writable yet (reconnect controller or re-apply)"
             return False, "LED udev rule not installed (sysfs LEDs are read-only)"
+        sony_rgb = _find_hid_sony_rgb_leds(serial)
+        if sony_rgb is not None:
+            if all(os.access(p, os.W_OK) for p in sony_rgb.values()):
+                return True, "LED permissions active"
+            return False, "DualShock 4 LED sysfs is read-only (re-install udev rules to enable)"
     if rule_installed:
         return True, "udev rule installed"
     return False, "LED udev rule not installed"
@@ -683,7 +688,7 @@ def _find_hid_sony_rgb_leds(serial: str) -> Optional[Dict[str, Path]]:
     target = serial.lower().strip()
     found: Dict[str, Path] = {}
     for entry in leds_root.iterdir():
-        for ch in ("red", "green", "blue"):
+        for ch in ("red", "green", "blue", "global"):
             if entry.name.endswith(f":{ch}"):
                 uevent = entry / "device" / "uevent"
                 try:
@@ -694,7 +699,7 @@ def _find_hid_sony_rgb_leds(serial: str) -> Optional[Dict[str, Path]]:
                             break
                 except Exception:
                     pass
-    if len(found) == 3:
+    if all(k in found for k in ("red", "green", "blue")):
         return found
     return None
 
@@ -723,6 +728,8 @@ def set_lightbar(serial: str, r: int, g: int, b: int, brightness: int = 255, kin
     if sony_rgb is not None:
         try:
             scale = brightness / 255.0
+            if "global" in sony_rgb and os.access(sony_rgb["global"], os.W_OK):
+                sony_rgb["global"].write_text("0\n" if (r == 0 and g == 0 and b == 0 or brightness == 0) else "1\n")
             for ch, val in (("red", int(r * scale)), ("green", int(g * scale)), ("blue", int(b * scale))):
                 p = sony_rgb[ch]
                 if os.access(p, os.W_OK):

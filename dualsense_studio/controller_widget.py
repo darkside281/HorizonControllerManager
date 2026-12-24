@@ -142,16 +142,20 @@ class DualSenseWidget(QWidget):
         p.setBrush(QBrush(grad))
         p.drawPath(body)
 
-        # --- Touchpad ---
-        tp_rect = QRectF(212, 88, 176, 86)
-        tp_path = QPainterPath()
-        tp_path.addRoundedRect(tp_rect, 12, 12)
+        # DualSense two-tone V-seam lines
+        p.setPen(QPen(QColor(60, 68, 84), 1.8))
+        p.drawLine(QPointF(165, 84), QPointF(186, 250))
+        p.drawLine(QPointF(435, 84), QPointF(414, 250))
+
+        # --- Trapezoidal Touchpad ---
+        tp_rect = QRectF(206, 86, 188, 84)
+        tp_poly = QPolygonF([QPointF(206, 86), QPointF(394, 86), QPointF(382, 168), QPointF(218, 168)])
 
         # Lightbar glow along touchpad edges
-        glow_pen = QPen(accent, 4.0)
+        glow_pen = QPen(accent, 3.5)
         p.setPen(glow_pen)
         p.setBrush(QColor(56, 60, 74) if s.touchpad_click else QColor(25, 28, 35))
-        p.drawPath(tp_path)
+        p.drawPolygon(tp_poly)
 
         p.setPen(QPen(QColor(150, 160, 180), 1))
         p.setFont(QFont("Sans", 8))
@@ -174,20 +178,19 @@ class DualSenseWidget(QWidget):
         p.drawText(QRectF(165, 108, 44, 14), Qt.AlignmentFlag.AlignCenter, "CREATE")
         p.drawText(QRectF(391, 108, 44, 14), Qt.AlignmentFlag.AlignCenter, "OPTIONS")
 
-        # --- PS Button ---
+        # --- PS Button & Mute Bar ---
         p.setPen(QPen(QColor(120, 130, 150), 1.5))
         p.setBrush(active_fill if s.ps else dim_fill)
-        p.drawEllipse(QPointF(300, 206), 13, 13)
+        p.drawEllipse(QPointF(300, 202), 13, 13)
         p.setPen(QColor(240, 244, 255))
         p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
-        p.drawText(QRectF(285, 194, 30, 24), Qt.AlignmentFlag.AlignCenter, "PS")
+        p.drawText(QRectF(285, 190, 30, 24), Qt.AlignmentFlag.AlignCenter, "PS")
+        p.setPen(QPen(QColor(88, 96, 114), 1.4))
+        p.setBrush(QColor(42, 46, 56))
+        p.drawRoundedRect(QRectF(286, 224, 28, 7), 3, 3)
 
         # --- D-Pad ---
-        cx, cy = 148, 155
-        self._draw_dpad_dir(p, cx, cy - 26, 20, 20, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx, cy + 26, 20, 20, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx - 26, cy, 20, 20, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx + 26, cy, 20, 20, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+        self._draw_cross_dpad(p, 148, 155, 18, 52, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
         # --- Face Buttons (Triangle, Circle, Cross, Square) ---
         fx, fy = 452, 155
@@ -270,6 +273,50 @@ class DualSenseWidget(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(235, 240, 250))
         p.drawPolygon(poly)
+
+    def _draw_cross_dpad(
+        self,
+        p: QPainter,
+        cx: float,
+        cy: float,
+        arm_w: float,
+        arm_l: float,
+        dpad_x: int,
+        dpad_y: int,
+        active_fill: QColor,
+        dim_fill: QColor,
+        border: QColor,
+    ) -> None:
+        hw, hl = arm_w / 2.0, arm_l / 2.0
+        cross = QPainterPath()
+        cross.moveTo(cx - hw, cy - hl)
+        cross.lineTo(cx + hw, cy - hl)
+        cross.lineTo(cx + hw, cy - hw)
+        cross.lineTo(cx + hl, cy - hw)
+        cross.lineTo(cx + hl, cy + hw)
+        cross.lineTo(cx + hw, cy + hw)
+        cross.lineTo(cx + hw, cy + hl)
+        cross.lineTo(cx - hw, cy + hl)
+        cross.lineTo(cx - hw, cy + hw)
+        cross.lineTo(cx - hl, cy + hw)
+        cross.lineTo(cx - hl, cy - hw)
+        cross.lineTo(cx - hw, cy - hw)
+        cross.closeSubpath()
+
+        p.setPen(QPen(border, 1.8))
+        p.setBrush(dim_fill)
+        p.drawPath(cross)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(active_fill)
+        if dpad_y < 0:
+            p.drawRoundedRect(QRectF(cx - hw + 1.5, cy - hl + 1.5, arm_w - 3.0, hl - hw), 3, 3)
+        if dpad_y > 0:
+            p.drawRoundedRect(QRectF(cx - hw + 1.5, cy + hw - 1.5, arm_w - 3.0, hl - hw), 3, 3)
+        if dpad_x < 0:
+            p.drawRoundedRect(QRectF(cx - hl + 1.5, cy - hw + 1.5, hl - hw, arm_w - 3.0), 3, 3)
+        if dpad_x > 0:
+            p.drawRoundedRect(QRectF(cx + hw - 1.5, cy - hw + 1.5, hl - hw, arm_w - 3.0), 3, 3)
 
     def _draw_face_btn(
         self, p: QPainter, cx: float, cy: float, symbol: str, symbol_color: QColor, pressed: bool
@@ -469,10 +516,7 @@ class DualSenseWidget(QWidget):
             p.setPen(QPen(QColor(72, 78, 94), 1.5))
             p.setBrush(QColor(30, 34, 42))
             p.drawEllipse(QPointF(cx, cy), 31, 31)
-        self._draw_dpad_dir(p, cx, cy - 22, 18, 18, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx, cy + 22, 18, 18, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx - 22, cy, 18, 18, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx + 22, cy, 18, 18, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+        self._draw_cross_dpad(p, cx, cy, 17, 48, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
         # Elite rear paddle indicators (subtle labels along lower inner grips)
         if model == "xbox_elite":
@@ -556,6 +600,13 @@ class DualSenseWidget(QWidget):
         self._draw_pill_button(p, 398, 102, 20, 26, "", s.options, active_fill, radius=9)
         p.drawText(QRectF(388, 130, 40, 12), Qt.AlignmentFlag.AlignCenter, "OPTIONS")
 
+        # Speaker grill dots above PS Button
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(72, 78, 94))
+        for r_idx in range(2):
+            for c_idx in range(5):
+                p.drawEllipse(QPointF(286 + c_idx * 7, 183 + r_idx * 6), 1.5, 1.5)
+
         # PS Button
         p.setPen(QPen(active_fill if s.ps else border_col, 2.0))
         p.setBrush(active_fill if s.ps else dim_fill)
@@ -565,11 +616,7 @@ class DualSenseWidget(QWidget):
         p.drawText(QRectF(286, 198, 28, 28), Qt.AlignmentFlag.AlignCenter, "PS")
 
         # D-Pad, Face Buttons, Symmetric Sticks
-        cx, cy = 148, 155
-        self._draw_dpad_dir(p, cx, cy - 26, 20, 20, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx, cy + 26, 20, 20, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx - 26, cy, 20, 20, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx + 26, cy, 20, 20, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+        self._draw_cross_dpad(p, 148, 155, 18, 52, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
         fx, fy = 452, 155
         self._draw_face_btn(p, fx, fy - 28, "△", QColor(64, 212, 156), s.triangle)
@@ -617,13 +664,17 @@ class DualSenseWidget(QWidget):
             p.setBrush(QColor(248, 113, 113) if i == 0 else QColor(64, 70, 84))
             p.drawRoundedRect(QRectF(298 + dx, 102, 4, 6), 1.5, 1.5)
 
-        # SELECT & START flanking PS button
+        # SELECT & START arrow flanking PS button
         self._draw_pill_button(p, 242, 134, 26, 12, "", s.create, active_fill, radius=4)
         p.setPen(QColor(150, 160, 180))
         p.setFont(QFont("Sans", 6, QFont.Weight.Bold))
         p.drawText(QRectF(235, 148, 40, 12), Qt.AlignmentFlag.AlignCenter, "SELECT")
 
-        self._draw_pill_button(p, 332, 134, 26, 12, "", s.options, active_fill, radius=4)
+        start_poly = QPolygonF([QPointF(334, 134), QPointF(358, 140), QPointF(334, 146)])
+        p.setPen(QPen(border_col, 1.5))
+        p.setBrush(active_fill if s.options else dim_fill)
+        p.drawPolygon(start_poly)
+        p.setPen(QColor(150, 160, 180))
         p.drawText(QRectF(325, 148, 40, 12), Qt.AlignmentFlag.AlignCenter, "START")
 
         # PS Button
@@ -635,11 +686,7 @@ class DualSenseWidget(QWidget):
         p.drawText(QRectF(286, 164, 28, 28), Qt.AlignmentFlag.AlignCenter, "PS")
 
         # D-Pad, Face Buttons, Symmetric Sticks
-        cx, cy = 148, 155
-        self._draw_dpad_dir(p, cx, cy - 26, 20, 20, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx, cy + 26, 20, 20, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx - 26, cy, 20, 20, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx + 26, cy, 20, 20, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+        self._draw_cross_dpad(p, 148, 155, 18, 52, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
         fx, fy = 452, 155
         self._draw_face_btn(p, fx, fy - 28, "△", QColor(64, 212, 156), s.triangle)
@@ -700,21 +747,17 @@ class DualSenseWidget(QWidget):
         p.drawPath(body)
 
         if model == "8bitdo_sn30":
-            # Symmetric sticks + Select/Start + Home/Star
+            # Symmetric sticks + Select/Start + Heart Home
             self._draw_pill_button(p, 248, 144, 32, 14, "SEL", s.create, active_fill, radius=7)
             self._draw_pill_button(p, 320, 144, 32, 14, "STR", s.options, active_fill, radius=7)
             p.setPen(QPen(accent if s.ps else border_col, 2.0))
             p.setBrush(accent if s.ps else dim_fill)
             p.drawEllipse(QPointF(300, 184), 11, 11)
             p.setPen(QColor(235, 240, 250))
-            p.setFont(QFont("Sans", 7, QFont.Weight.Bold))
-            p.drawText(QRectF(288, 172, 24, 24), Qt.AlignmentFlag.AlignCenter, "8B")
+            p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
+            p.drawText(QRectF(288, 172, 24, 24), Qt.AlignmentFlag.AlignCenter, "♡")
 
-            cx, cy = 148, 155
-            self._draw_dpad_dir(p, cx, cy - 24, 19, 19, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx, cy + 24, 19, 19, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx - 24, cy, 19, 19, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx + 24, cy, 19, 19, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+            self._draw_cross_dpad(p, 148, 155, 18, 50, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
             fx, fy = 452, 155
             self._draw_xbox_face_btn(p, fx, fy - 26, "X", QColor(96, 165, 250), s.triangle)
@@ -725,24 +768,27 @@ class DualSenseWidget(QWidget):
             self._draw_stick(p, 218, 212, s.lx, s.ly, s.l3, "LS", active_fill, self._left_trail)
             self._draw_stick(p, 382, 212, s.rx, s.ry, s.r3, "RS", active_fill, self._right_trail)
         else:
-            # 8BitDo Ultimate asymmetric layout
+            # 8BitDo Ultimate / Ultimate 2: grip seams, L4/R4, heart Home, PL/PR paddles
+            p.setPen(QPen(QColor(58, 64, 78), 1.4))
+            p.drawLine(QPointF(108, 190), QPointF(88, 326))
+            p.drawLine(QPointF(492, 190), QPointF(512, 326))
+            self._draw_pill_button(p, 210, 50, 30, 22, "L4", False, active_fill)
+            self._draw_pill_button(p, 360, 50, 30, 22, "R4", False, active_fill)
+
             p.setPen(QPen(accent if s.ps else border_col, 2.0))
             p.setBrush(accent if s.ps else QColor(28, 32, 40))
-            p.drawEllipse(QPointF(300, 124), 14, 14)
+            p.drawEllipse(QPointF(300, 120), 14, 14)
             p.setPen(QColor(255, 255, 255) if s.ps else QColor(200, 210, 225))
-            p.setFont(QFont("Sans", 7, QFont.Weight.Bold))
-            p.drawText(QRectF(286, 110, 28, 28), Qt.AlignmentFlag.AlignCenter, "8B")
+            p.setFont(QFont("Sans", 9, QFont.Weight.Bold))
+            p.drawText(QRectF(286, 106, 28, 28), Qt.AlignmentFlag.AlignCenter, "♡")
 
-            self._draw_pill_button(p, 234, 154, 24, 16, "−", s.create, active_fill, radius=8)
-            self._draw_pill_button(p, 288, 174, 24, 16, "★", s.share, active_fill, radius=8)
-            self._draw_pill_button(p, 342, 154, 24, 16, "+", s.options, active_fill, radius=8)
+            self._draw_pill_button(p, 242, 114, 22, 15, "−", s.create, active_fill, radius=7)
+            self._draw_pill_button(p, 336, 114, 22, 15, "+", s.options, active_fill, radius=7)
+            self._draw_pill_button(p, 266, 146, 22, 15, "▣", False, active_fill, radius=7)
+            self._draw_pill_button(p, 312, 146, 22, 15, "★", s.share, active_fill, radius=7)
 
             self._draw_stick(p, 152, 148, s.lx, s.ly, s.l3, "LS", active_fill, self._left_trail)
-            cx, cy = 220, 214
-            self._draw_dpad_dir(p, cx, cy - 22, 18, 18, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx, cy + 22, 18, 18, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx - 22, cy, 18, 18, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx + 22, cy, 18, 18, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+            self._draw_cross_dpad(p, 220, 214, 17, 48, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
             self._draw_stick(p, 380, 214, s.rx, s.ry, s.r3, "RS", active_fill, self._right_trail)
             fx, fy = 448, 148
@@ -750,6 +796,14 @@ class DualSenseWidget(QWidget):
             self._draw_xbox_face_btn(p, fx + 26, fy, "B", QColor(248, 113, 113), s.circle)
             self._draw_xbox_face_btn(p, fx, fy + 26, "A", QColor(74, 222, 128), s.cross)
             self._draw_xbox_face_btn(p, fx - 26, fy, "X", QColor(96, 165, 250), s.square)
+
+            # PL / PR rear paddle badges
+            p.setPen(QPen(QColor(88, 96, 114), 1.4))
+            p.setBrush(QColor(28, 32, 42))
+            p.setFont(QFont("Sans", 7, QFont.Weight.Bold))
+            for px, lbl in ((262, "PL"), (312, "PR")):
+                p.drawRoundedRect(QRectF(px, 276, 26, 15), 5, 5)
+                p.drawText(QRectF(px, 276, 26, 15), Qt.AlignmentFlag.AlignCenter, lbl)
 
     def _paint_razer(self, p: QPainter) -> None:
         s = self._state
@@ -815,11 +869,7 @@ class DualSenseWidget(QWidget):
             p.setFont(QFont("Sans", 8, QFont.Weight.Bold))
             p.drawText(QRectF(286, 184, 28, 28), Qt.AlignmentFlag.AlignCenter, "RZ")
 
-            cx, cy = 148, 155
-            self._draw_dpad_dir(p, cx, cy - 24, 19, 19, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx, cy + 24, 19, 19, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx - 24, cy, 19, 19, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx + 24, cy, 19, 19, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+            self._draw_cross_dpad(p, 148, 155, 18, 50, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
             fx, fy = 452, 155
             self._draw_face_btn(p, fx, fy - 28, "△", QColor(64, 212, 156), s.triangle)
@@ -847,10 +897,7 @@ class DualSenseWidget(QWidget):
             p.setPen(QPen(QColor(64, 70, 84), 1.5))
             p.setBrush(QColor(24, 27, 34))
             p.drawEllipse(QPointF(cx, cy), 33, 33)
-            self._draw_dpad_dir(p, cx, cy - 22, 18, 18, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx, cy + 22, 18, 18, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx - 22, cy, 18, 18, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-            self._draw_dpad_dir(p, cx + 22, cy, 18, 18, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+            self._draw_cross_dpad(p, cx, cy, 17, 48, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
             self._draw_stick(p, 380, 214, s.rx, s.ry, s.r3, "RS", active_fill, self._right_trail)
             fx, fy = 448, 148
@@ -858,6 +905,14 @@ class DualSenseWidget(QWidget):
             self._draw_xbox_face_btn(p, fx + 26, fy, "B", QColor(248, 113, 113), s.circle)
             self._draw_xbox_face_btn(p, fx, fy + 26, "A", QColor(74, 222, 128), s.cross)
             self._draw_xbox_face_btn(p, fx - 26, fy, "X", QColor(96, 165, 250), s.square)
+
+            # M3..M6 rear paddle indicators
+            p.setPen(QPen(razer_green, 1.2))
+            p.setBrush(QColor(24, 28, 36))
+            p.setFont(QFont("Sans", 7, QFont.Weight.Bold))
+            for px, py, lbl in ((144, 274, "M3"), (130, 294, "M4"), (430, 274, "M5"), (444, 294, "M6")):
+                p.drawRoundedRect(QRectF(px, py, 24, 14), 5, 5)
+                p.drawText(QRectF(px, py, 24, 14), Qt.AlignmentFlag.AlignCenter, lbl)
 
     def _paint_switch_pro(self, p: QPainter) -> None:
         s = self._state
@@ -911,13 +966,9 @@ class DualSenseWidget(QWidget):
             p.setBrush(QColor(74, 222, 128) if i == 0 else QColor(64, 70, 84))
             p.drawRoundedRect(QRectF(298 + dx, 232, 4, 5), 1.5, 1.5)
 
-        # Asymmetric Sticks + D-Pad + Nintendo Face Buttons (X/A/B/Y)
+        # Asymmetric Sticks + Connected Cross D-Pad + Nintendo Face Buttons (X/A/B/Y)
         self._draw_stick(p, 152, 148, s.lx, s.ly, s.l3, "LS", active_fill, self._left_trail)
-        cx, cy = 220, 214
-        self._draw_dpad_dir(p, cx, cy - 22, 18, 18, "▲", s.dpad_y < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx, cy + 22, 18, 18, "▼", s.dpad_y > 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx - 22, cy, 18, 18, "◀", s.dpad_x < 0, active_fill, dim_fill, border_col)
-        self._draw_dpad_dir(p, cx + 22, cy, 18, 18, "▶", s.dpad_x > 0, active_fill, dim_fill, border_col)
+        self._draw_cross_dpad(p, 220, 214, 17, 48, s.dpad_x, s.dpad_y, active_fill, dim_fill, border_col)
 
         self._draw_stick(p, 380, 214, s.rx, s.ry, s.r3, "RS", active_fill, self._right_trail)
         fx, fy = 448, 148

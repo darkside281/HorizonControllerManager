@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QThread, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -35,6 +36,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -73,7 +75,7 @@ from .backend import (
 )
 from .controller_widget import DualSenseWidget
 from .dsu_server import DsuServer
-from .remapper import VirtualRemapper
+from .remapper import GAMEPAD_TARGETS, KEY_MOUSE_TARGETS, SOURCE_BUTTONS, VirtualRemapper
 
 CONFIG_PATH = Path.home() / ".config" / "dualsense-studio" / "settings.json"
 AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dualsense-studio.desktop"
@@ -819,29 +821,29 @@ class MainWindow(QMainWindow):
 
         self.controller_widget = DualSenseWidget()
         self.controller_widget.set_lightbar_color(*self._current_rgb)
-        viz_layout.addWidget(self.controller_widget)
+        viz_layout.addWidget(self.controller_widget, stretch=1)
 
         self.telem_panel = QWidget()
         telem_box = QVBoxLayout(self.telem_panel)
         telem_box.setContentsMargins(0, 0, 0, 0)
-        telem_box.setSpacing(6)
+        telem_box.setSpacing(4)
 
         telem_row = QHBoxLayout()
-        self.telem_label = QLabel("LS: (128, 128)  |  RS: (128, 128)  |  L2: 0  |  R2: 0  |  Touch: --")
-        self.telem_label.setStyleSheet("color: #9aa5bc; font-family: monospace; font-size: 12px;")
-        telem_row.addWidget(self.telem_label)
-        telem_row.addStretch()
+        self.telem_label = QLabel("LS: (128, 128)  RS: (128, 128)  L2: 0  R2: 0")
+        self.telem_label.setStyleSheet("color: #9aa5bc; font-family: monospace; font-size: 11px;")
+        self.telem_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        telem_row.addWidget(self.telem_label, stretch=1)
 
         rumble_left_btn = QPushButton("L")
         rumble_left_btn.setToolTip("Test Left (Strong) Rumble Motor")
         rumble_left_btn.setObjectName("presetBtn")
-        rumble_left_btn.clicked.connect(lambda: self._on_test_rumble(strong=0xC000, weak=0, label="Left"))
+        rumble_left_btn.clicked.connect(lambda: self._on_test_rumble(left=True, right=False, label="Left"))
         telem_row.addWidget(rumble_left_btn)
 
         rumble_right_btn = QPushButton("R")
         rumble_right_btn.setToolTip("Test Right (Weak) Rumble Motor")
         rumble_right_btn.setObjectName("presetBtn")
-        rumble_right_btn.clicked.connect(lambda: self._on_test_rumble(strong=0, weak=0xC000, label="Right"))
+        rumble_right_btn.clicked.connect(lambda: self._on_test_rumble(left=False, right=True, label="Right"))
         telem_row.addWidget(rumble_right_btn)
 
         rumble_btn = QPushButton("Test Rumble")
@@ -850,14 +852,15 @@ class MainWindow(QMainWindow):
         telem_box.addLayout(telem_row)
 
         drift_row = QHBoxLayout()
-        self.drift_label = QLabel("LS Drift: 0.0%  |  RS Drift: 0.0%")
-        self.drift_label.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 12px;")
+        self.drift_label = QLabel("LS Drift: 0.0% | RS Drift: 0.0%")
+        self.drift_label.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 11px;")
+        self.drift_label.setFixedWidth(238)
         drift_row.addWidget(self.drift_label)
 
-        self.poll_label = QLabel("  |  Poll: -- Hz")
-        self.poll_label.setStyleSheet("color: #38bdf8; font-family: monospace; font-size: 12px;")
-        drift_row.addWidget(self.poll_label)
-        drift_row.addStretch()
+        self.poll_label = QLabel("| Poll: -- Hz")
+        self.poll_label.setStyleSheet("color: #38bdf8; font-family: monospace; font-size: 11px;")
+        self.poll_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        drift_row.addWidget(self.poll_label, stretch=1)
 
         self.circularity_cb = QCheckBox("Circularity Trace")
         self.circularity_cb.toggled.connect(self.controller_widget.set_circularity_mode)
@@ -867,6 +870,45 @@ class MainWindow(QMainWindow):
         clear_trace_btn.clicked.connect(self.controller_widget.clear_circularity)
         drift_row.addWidget(clear_trace_btn)
         telem_box.addLayout(drift_row)
+
+        rumble_row = QHBoxLayout()
+        rumble_lbl = QLabel("Rumble Intensity:")
+        rumble_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        rumble_row.addWidget(rumble_lbl)
+
+        self.rumble_intensity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.rumble_intensity_slider.setRange(10, 100)
+        self.rumble_intensity_slider.setValue(75)
+        self.rumble_intensity_slider.setFixedWidth(120)
+        self.rumble_intensity_slider.valueChanged.connect(
+            lambda v: self.rumble_intensity_lbl.setText(f"{v}%")
+        )
+        rumble_row.addWidget(self.rumble_intensity_slider)
+
+        self.rumble_intensity_lbl = QLabel("75%")
+        self.rumble_intensity_lbl.setFixedWidth(34)
+        self.rumble_intensity_lbl.setStyleSheet("color: #cbd5e1; font-family: monospace; font-size: 11px;")
+        rumble_row.addWidget(self.rumble_intensity_lbl)
+
+        dur_lbl = QLabel("Duration:")
+        dur_lbl.setStyleSheet("color: #94a3b8; font-size: 11px; margin-left: 8px;")
+        rumble_row.addWidget(dur_lbl)
+
+        self.rumble_duration_combo = QComboBox()
+        self.rumble_duration_combo.addItem("Short (200 ms)", 200)
+        self.rumble_duration_combo.addItem("Medium (500 ms)", 500)
+        self.rumble_duration_combo.addItem("Long (1500 ms)", 1500)
+        self.rumble_duration_combo.setCurrentIndex(1)
+        rumble_row.addWidget(self.rumble_duration_combo)
+        rumble_row.addStretch()
+
+        self.touch_label = QLabel("Touch: --")
+        self.touch_label.setStyleSheet("color: #94a3b8; font-family: monospace; font-size: 11px;")
+        self.touch_label.setFixedWidth(130)
+        self.touch_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        rumble_row.addWidget(self.touch_label)
+        telem_box.addLayout(rumble_row)
+
         viz_layout.addWidget(self.telem_panel)
 
         left_panel.addWidget(viz_group)
@@ -893,6 +935,7 @@ class MainWindow(QMainWindow):
             ("Colors & LEDs", self._build_colors_tab()),
             ("Triggers", self._build_triggers_tab()),
             ("Deadzones", self._build_deadzones_tab()),
+            ("Remapping", self._build_remapping_tab()),
             ("Audio & Mic", self._build_audio_tab()),
             ("Motion", self._build_motion_tab()),
             ("Profiles", self._build_profiles_tab()),
@@ -1142,6 +1185,212 @@ class MainWindow(QMainWindow):
 
         self._select_dz_target("L3")
         return tab
+
+    def _get_remap_settings(self) -> Dict[str, object]:
+        rm = self._settings.setdefault("remapping", {})
+        if not isinstance(rm, dict):
+            rm = {}
+            self._settings["remapping"] = rm
+        rm.setdefault("base", {})
+        rm.setdefault("shift", {})
+        rm.setdefault("shift_button", "")
+        rm.setdefault("macros", {})
+        return rm
+
+    def _build_remapping_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        rm = self._get_remap_settings()
+
+        top_group = QGroupBox("Virtual Controller && Shift Layer")
+        top_layout = QVBoxLayout(top_group)
+
+        self.remap_uinput_cb = QCheckBox("Enable Virtual Controller (uinput) for Remaps && Macros")
+        self.remap_uinput_cb.toggled.connect(self._on_uinput_toggled)
+        top_layout.addWidget(self.remap_uinput_cb)
+
+        layer_row = QHBoxLayout()
+        layer_row.addWidget(QLabel("Edit Layer:"))
+        self.remap_layer_combo = QComboBox()
+        self.remap_layer_combo.addItem("Base Layer", "base")
+        self.remap_layer_combo.addItem("Shift Layer", "shift")
+        self.remap_layer_combo.currentIndexChanged.connect(self._refresh_remap_combos)
+        layer_row.addWidget(self.remap_layer_combo)
+
+        layer_row.addWidget(QLabel("Shift Button:"))
+        self.shift_btn_combo = QComboBox()
+        self.shift_btn_combo.addItem("None", "")
+        for key, lbl, _code in SOURCE_BUTTONS:
+            if key in ("l1", "r1", "create", "options", "l3", "r3"):
+                self.shift_btn_combo.addItem(lbl, key)
+        idx = self.shift_btn_combo.findData(str(rm.get("shift_button", "")))
+        if idx >= 0:
+            self.shift_btn_combo.setCurrentIndex(idx)
+        self.shift_btn_combo.currentIndexChanged.connect(self._on_shift_btn_changed)
+        layer_row.addWidget(self.shift_btn_combo)
+
+        reset_layer_btn = QPushButton("Reset Layer")
+        reset_layer_btn.setObjectName("presetBtn")
+        reset_layer_btn.clicked.connect(self._on_reset_remap_layer)
+        layer_row.addWidget(reset_layer_btn)
+        top_layout.addLayout(layer_row)
+        layout.addWidget(top_group)
+
+        map_group = QGroupBox("Button Mappings")
+        map_grid = QGridLayout(map_group)
+        map_grid.setSpacing(6)
+        self._remap_combos: Dict[str, QComboBox] = {}
+        for i, (key, lbl, _code) in enumerate(SOURCE_BUTTONS):
+            r = i // 2
+            c = (i % 2) * 2
+            b_lbl = QLabel(f"{lbl}:")
+            b_lbl.setStyleSheet("font-size: 11px;")
+            cb = QComboBox()
+            cb.currentIndexChanged.connect(lambda _idx, k=key: self._on_remap_combo_changed(k))
+            self._remap_combos[key] = cb
+            map_grid.addWidget(b_lbl, r, c)
+            map_grid.addWidget(cb, r, c + 1)
+        layout.addWidget(map_group)
+
+        macro_group = QGroupBox("Macros (comma-separated keys / delays in ms)")
+        macro_layout = QVBoxLayout(macro_group)
+        m_row = QHBoxLayout()
+        self.macro_name_edit = QLineEdit()
+        self.macro_name_edit.setPlaceholderText("Macro name (e.g. Reload)")
+        self.macro_name_edit.setFixedWidth(135)
+        m_row.addWidget(self.macro_name_edit)
+
+        self.macro_steps_edit = QLineEdit()
+        self.macro_steps_edit.setPlaceholderText("Steps (e.g. KEY_E, 60, KEY_R)")
+        m_row.addWidget(self.macro_steps_edit, stretch=1)
+
+        save_m_btn = QPushButton("Save")
+        save_m_btn.setObjectName("primaryBtn")
+        save_m_btn.clicked.connect(self._on_save_macro)
+        m_row.addWidget(save_m_btn)
+
+        del_m_btn = QPushButton("Delete")
+        del_m_btn.setObjectName("presetBtn")
+        del_m_btn.clicked.connect(self._on_delete_macro)
+        m_row.addWidget(del_m_btn)
+        macro_layout.addLayout(m_row)
+
+        self.macro_list_lbl = QLabel("")
+        self.macro_list_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.macro_list_lbl.setWordWrap(True)
+        macro_layout.addWidget(self.macro_list_lbl)
+        layout.addWidget(macro_group)
+
+        layout.addStretch()
+        self._refresh_macro_ui()
+        self._sync_remapper_config()
+        return tab
+
+    def _refresh_macro_ui(self) -> None:
+        rm = self._get_remap_settings()
+        macros = rm.get("macros", {})
+        if not isinstance(macros, dict):
+            macros = {}
+        if macros:
+            self.macro_list_lbl.setText(
+                "Saved macros: " + ", ".join(f"{k} ({v})" for k, v in macros.items())
+            )
+        else:
+            self.macro_list_lbl.setText("No saved macros yet. Add one above, then assign it to any button.")
+        self._refresh_remap_combos()
+
+    def _refresh_remap_combos(self) -> None:
+        rm = self._get_remap_settings()
+        layer = str(self.remap_layer_combo.currentData())
+        layer_map = rm.get(layer, {})
+        if not isinstance(layer_map, dict):
+            layer_map = {}
+        macros = rm.get("macros", {})
+        if not isinstance(macros, dict):
+            macros = {}
+
+        options = list(GAMEPAD_TARGETS) + list(KEY_MOUSE_TARGETS) + [
+            (f"Macro: {m_name}", f"macro:{m_name}") for m_name in macros.keys()
+        ]
+        for key, cb in self._remap_combos.items():
+            cb.blockSignals(True)
+            cb.clear()
+            for lbl, val in options:
+                cb.addItem(lbl, val)
+            cur_val = str(layer_map.get(key, ""))
+            idx = cb.findData(cur_val)
+            cb.setCurrentIndex(idx if idx >= 0 else 0)
+            cb.blockSignals(False)
+
+    def _sync_remapper_config(self) -> None:
+        rm = self._get_remap_settings()
+        base = rm.get("base", {}) if isinstance(rm.get("base"), dict) else {}
+        shift = rm.get("shift", {}) if isinstance(rm.get("shift"), dict) else {}
+        macros = rm.get("macros", {}) if isinstance(rm.get("macros"), dict) else {}
+        shift_btn = str(rm.get("shift_button", ""))
+        self._remapper.configure_remapping(base, shift, shift_btn, macros)
+
+    def _on_shift_btn_changed(self) -> None:
+        rm = self._get_remap_settings()
+        rm["shift_button"] = str(self.shift_btn_combo.currentData())
+        self._sync_remapper_config()
+        self._save_settings()
+
+    def _on_remap_combo_changed(self, key: str) -> None:
+        rm = self._get_remap_settings()
+        layer = str(self.remap_layer_combo.currentData())
+        layer_map = rm.setdefault(layer, {})
+        if not isinstance(layer_map, dict):
+            layer_map = {}
+            rm[layer] = layer_map
+        val = str(self._remap_combos[key].currentData())
+        if val:
+            layer_map[key] = val
+        else:
+            layer_map.pop(key, None)
+        self._sync_remapper_config()
+        self._save_settings()
+
+    def _on_reset_remap_layer(self) -> None:
+        rm = self._get_remap_settings()
+        layer = str(self.remap_layer_combo.currentData())
+        rm[layer] = {}
+        self._refresh_remap_combos()
+        self._sync_remapper_config()
+        self._save_settings()
+
+    def _on_save_macro(self) -> None:
+        name = self.macro_name_edit.text().strip()
+        steps = self.macro_steps_edit.text().strip()
+        if not name or not steps:
+            self.statusBar().showMessage("Enter both a macro name and steps (e.g. KEY_E, 60, KEY_R)")
+            return
+        rm = self._get_remap_settings()
+        macros = rm.setdefault("macros", {})
+        if isinstance(macros, dict):
+            macros[name] = steps
+        self.macro_name_edit.clear()
+        self.macro_steps_edit.clear()
+        self._refresh_macro_ui()
+        self._sync_remapper_config()
+        self._save_settings()
+        self.statusBar().showMessage(f"Saved macro '{name}'")
+
+    def _on_delete_macro(self) -> None:
+        name = self.macro_name_edit.text().strip()
+        rm = self._get_remap_settings()
+        macros = rm.get("macros", {})
+        if isinstance(macros, dict) and name in macros:
+            del macros[name]
+            self.macro_name_edit.clear()
+            self._refresh_macro_ui()
+            self._sync_remapper_config()
+            self._save_settings()
+            self.statusBar().showMessage(f"Deleted macro '{name}'")
+        else:
+            self.statusBar().showMessage("Type the macro name to delete in the Macro name box")
 
     def _get_dz_config(self, target: str) -> Dict[str, object]:
         dz_map = self._settings.setdefault("deadzones", deepcopy(DEFAULT_DEADZONES))
@@ -1989,6 +2238,7 @@ class MainWindow(QMainWindow):
                 "Colors & LEDs",
                 "Triggers",
                 "Deadzones",
+                "Remapping",
                 "Audio & Mic",
                 "Motion",
                 "Profiles",
@@ -2092,24 +2342,30 @@ class MainWindow(QMainWindow):
         t0 = state.touches.get(0, (False, 0, 0))
         touch_str = f"({t0[1]}, {t0[2]})" if t0[0] else "--"
         self.telem_label.setText(
-            f"LS: ({state.lx:3d}, {state.ly:3d})  |  "
-            f"RS: ({state.rx:3d}, {state.ry:3d})  |  "
-            f"L2: {state.l2:3d}  |  R2: {state.r2:3d}  |  Touch: {touch_str}"
+            f"LS: ({state.lx}, {state.ly})  RS: ({state.rx}, {state.ry})  L2: {state.l2}  R2: {state.r2}"
         )
+        self.touch_label.setText(f"Touch: {touch_str}")
         ldrift = math.hypot((state.lx - 127.5) / 127.5, (state.ly - 127.5) / 127.5) * 100.0
         rdrift = math.hypot((state.rx - 127.5) / 127.5, (state.ry - 127.5) / 127.5) * 100.0
-        self.drift_label.setText(f"LS Drift: {ldrift:.1f}%  |  RS Drift: {rdrift:.1f}%")
+        self.drift_label.setText(f"LS Drift: {ldrift:.1f}% | RS Drift: {rdrift:.1f}%")
 
     def _on_uinput_toggled(self, checked: bool) -> None:
+        for cb in (self.uinput_cb, getattr(self, "remap_uinput_cb", None)):
+            if cb is not None and cb.isChecked() != checked:
+                cb.blockSignals(True)
+                cb.setChecked(checked)
+                cb.blockSignals(False)
         if checked:
             ok, msg = self._remapper.start()
             if ok:
                 self.uinput_status_lbl.setText("Active — Horizon Virtual Controller is publishing processed inputs")
                 self.uinput_status_lbl.setStyleSheet("color: #4ade80; font-size: 11px;")
             else:
-                self.uinput_cb.blockSignals(True)
-                self.uinput_cb.setChecked(False)
-                self.uinput_cb.blockSignals(False)
+                for cb in (self.uinput_cb, getattr(self, "remap_uinput_cb", None)):
+                    if cb is not None:
+                        cb.blockSignals(True)
+                        cb.setChecked(False)
+                        cb.blockSignals(False)
                 self.uinput_status_lbl.setText(f"Could not start uinput: {msg}")
                 self.uinput_status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
         else:
@@ -2378,17 +2634,38 @@ class MainWindow(QMainWindow):
         ok, msg = set_trigger_effect(self._active_device.serial, "both", "off", [])
         self.statusBar().showMessage("Adaptive triggers reset" if ok else f"Trigger error: {msg}")
 
-    def _on_test_rumble(self, strong: int = 0x8000, weak: int = 0x8000, label: str = "Both") -> None:
+    def _on_test_rumble(self, left: bool = True, right: bool = True, label: str = "Both") -> None:
         if not self._active_device or not self._active_device.gamepad_path:
             self.statusBar().showMessage("No gamepad device available for rumble")
             return
-        ok = trigger_rumble(self._active_device.gamepad_path, strong=strong, weak=weak)
-        if ok:
-            self.statusBar().showMessage(f"Rumble test ({label}) played")
-        elif self._active_device.kind == "xbox" and self._active_device.connection.lower() == "bluetooth":
-            self.statusBar().showMessage("Rumble not supported over Bluetooth on stock driver (use USB for rumble)")
-        else:
-            self.statusBar().showMessage("Rumble test failed")
+        pct = self.rumble_intensity_slider.value()
+        dur_ms = int(self.rumble_duration_combo.currentData())
+        mag = max(0x1000, min(0xFFFF, int(round(0xFFFF * (pct / 100.0)))))
+        strong = mag if left else 0
+        weak = mag if right else 0
+        path = self._active_device.gamepad_path
+        is_xbox_bt = self._active_device.kind == "xbox" and self._active_device.connection.lower() == "bluetooth"
+
+        class _RumbleThread(QThread):
+            done = pyqtSignal(bool)
+
+            def run(self_t) -> None:
+                self_t.done.emit(trigger_rumble(path, strong=strong, weak=weak, duration_ms=dur_ms))
+
+        self.statusBar().showMessage(f"Playing {label} rumble ({pct}%, {dur_ms} ms)...")
+        self._rumble_worker = _RumbleThread(self)
+        self._rumble_worker.done.connect(
+            lambda ok: self.statusBar().showMessage(
+                f"Rumble test ({label}, {pct}%, {dur_ms} ms) played"
+                if ok
+                else (
+                    "Rumble not supported over Bluetooth on stock driver (use USB for rumble)"
+                    if is_xbox_bt
+                    else "Rumble test failed"
+                )
+            )
+        )
+        self._rumble_worker.start()
 
     def _on_options_dsu_toggled(self, checked: bool) -> None:
         if self.dsu_cb.isChecked() != checked:

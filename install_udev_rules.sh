@@ -8,9 +8,10 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 $RUN_PREFIX tee "$RULE_FILE" > /dev/null <<'EOF'
-# Allow user-space control of PlayStation DualSense RGB & Player LEDs via sysfs
+# Allow user-space control of PlayStation DualSense & DualShock 4 RGB & Player LEDs via sysfs
 SUBSYSTEM=="leds", KERNEL=="*rgb:indicator*", ACTION=="add|change", RUN+="/bin/chmod 0666 %S%p/brightness %S%p/multi_intensity"
 SUBSYSTEM=="leds", KERNEL=="*white:player-*", ACTION=="add|change", RUN+="/bin/chmod 0666 %S%p/brightness"
+SUBSYSTEM=="leds", KERNEL=="input*:red|input*:green|input*:blue|input*:global", ACTION=="add|change", RUN+="/bin/chmod 0666 %S%p/brightness"
 EOF
 
 $RUN_PREFIX udevadm control --reload-rules
